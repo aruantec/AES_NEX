@@ -1,0 +1,6 @@
+[package]
+name = "aruannex-snap"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal little-endian binary reader/writer for emulator savestates"
+license = "MIT"

@@ -1,0 +1,25 @@
+[package]
+name = "aruannex"
+version = "0.1.0"
+edition = "2024"
+description = "Nintendo console emulator cores (NES first) — standalone library, written from public hardware documentation"
+license = "MIT"
+
+[workspace]
+members = ["cpu/m6502", "snap"]
+
+[dependencies]
+aruan-6502 = { package = "aruannex-6502", path = "cpu/m6502" }
+aruan-snap = { package = "aruannex-snap", path = "snap" }
+zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+png = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The test ROMs run millions of instructions.
+[profile.test]
+opt-level = 3
