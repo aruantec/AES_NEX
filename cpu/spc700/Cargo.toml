@@ -1,0 +1,12 @@
+[package]
+name = "aruannex-spc700"
+version = "0.1.0"
+edition = "2024"
+description = "Cycle-stepped Sony SPC700 CPU core"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { package = "aruannex-snap", path = "../../snap" }
+
+[dev-dependencies]
+serde_json = "1"

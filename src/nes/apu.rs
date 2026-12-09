@@ -527,6 +527,8 @@ pub struct Apu {
     cycle: u64,
     /// The DMC wants a byte (the bus performs the DMA).
     pub dmc_request: bool,
+    /// Debug: register writes (cycle, address, value) while `Some`.
+    pub trace: Option<Vec<(u64, u16, u8)>>,
     pulse_table: [f32; 31],
     tnd_table: [f32; 203],
 }
@@ -555,6 +557,7 @@ impl Apu {
             fc_reset: 0,
             cycle: 0,
             dmc_request: false,
+            trace: None,
             pulse_table,
             tnd_table,
         };
@@ -604,6 +607,9 @@ impl Apu {
     }
 
     pub fn write(&mut self, addr: u16, v: u8) {
+        if let Some(t) = self.trace.as_mut() {
+            t.push((self.cycle, addr, v));
+        }
         match addr {
             0x4000..=0x4003 => self.p1.write(addr, v),
             0x4004..=0x4007 => self.p2.write(addr, v),

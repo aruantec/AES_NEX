@@ -2,3 +2,4 @@
 //! module; the NES (Famicom) is the first.
 
 pub mod nes;
+pub mod snes;

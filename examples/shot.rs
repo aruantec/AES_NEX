@@ -30,6 +30,7 @@ fn main() {
                 .collect()
         })
         .unwrap_or_default();
+    let mut peaks = std::collections::BTreeMap::new();
     for f in 0..frames {
         let mut p1 = 0;
         for &(b, at) in &presses {
@@ -39,6 +40,14 @@ fn main() {
         }
         nes.set_inputs(Inputs { p1, p2: 0 });
         nes.run_frame();
+        // AUDIO=1: the loudest sample of each second.
+        let peak = nes.take_audio().iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+        if std::env::var_os("AUDIO").is_some() {
+            *peaks.entry(f / 60).or_insert(0) = peak.max(*peaks.get(&(f / 60)).unwrap_or(&0));
+        }
+    }
+    if !peaks.is_empty() {
+        println!("audio peak per second: {:?}", peaks.values().collect::<Vec<_>>());
     }
     let f = std::fs::File::create(&a[3]).unwrap();
     let mut e = png::Encoder::new(BufWriter::new(f), 256, 240);

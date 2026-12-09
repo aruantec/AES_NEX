@@ -1,0 +1,12 @@
+[package]
+name = "aruannex-65816"
+version = "0.1.0"
+edition = "2024"
+description = "Cycle-stepped WDC 65C816 / Ricoh 5A22 CPU core"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { package = "aruannex-snap", path = "../../snap" }
+
+[dev-dependencies]
+serde_json = "1"
