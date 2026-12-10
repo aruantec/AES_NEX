@@ -1,0 +1,9 @@
+[package]
+name = "aruannex-arm7"
+version = "0.1.0"
+edition = "2024"
+description = "ARM7TDMI CPU core (ARMv4T: ARM and Thumb)"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { package = "aruannex-snap", path = "../../snap" }

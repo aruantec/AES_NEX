@@ -2,17 +2,19 @@
 name = "aruannex"
 version = "0.1.0"
 edition = "2024"
-description = "Nintendo console emulator cores (NES, SNES) — standalone library, written from public hardware documentation"
+description = "Nintendo console emulator cores (NES, SNES, N64, GBA) — standalone library, written from public hardware documentation"
 license = "MIT"
 
 [workspace]
-members = ["cpu/m6502", "cpu/w65816", "cpu/spc700", "snap"]
+members = ["cpu/m6502", "cpu/w65816", "cpu/spc700", "cpu/vr4300", "cpu/arm7tdmi", "snap"]
 
 [dependencies]
 aruan-6502 = { package = "aruannex-6502", path = "cpu/m6502" }
 aruan-snap = { package = "aruannex-snap", path = "snap" }
 aruan-65816 = { package = "aruannex-65816", path = "cpu/w65816" }
 aruan-spc700 = { package = "aruannex-spc700", path = "cpu/spc700" }
+aruan-vr4300 = { package = "aruannex-vr4300", path = "cpu/vr4300" }
+aruan-arm7 = { package = "aruannex-arm7", path = "cpu/arm7tdmi" }
 zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

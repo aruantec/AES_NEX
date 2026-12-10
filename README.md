@@ -1,7 +1,7 @@
 # AruanNEX
 
-AES Oxide - Nintendo console emulator cores in Rust: NES / Famicom and
-SNES / Super Famicom
+AES Oxide - Nintendo console emulator cores in Rust: NES / Famicom,
+SNES / Super Famicom, Nintendo 64 and Game Boy Advance
 
 A standalone library crate. The host loads a cartridge image, drives
 `Nes::run_frame`, pulls the 256x240 framebuffer and 48 kHz stereo
@@ -72,6 +72,45 @@ NES 2.0 header.
   `Snes::load_with_firmware`, or the cartridge image carries it appended.
   No firmware is included. DSP-1 games also run without it.
 
+## Nintendo 64
+
+- **System**: VR4300 (`aruannex-vr4300` crate) at 93.75 MHz with the
+  RSP and RDP; MI, VI, AI, PI, SI and RI with DMA timing and
+  interrupts; 8 MiB RDRAM (Expansion Pak) initialised by the game's own
+  boot code. The PIF boot ROM is never needed: its documented work is
+  done in its place.
+- **Cartridges**: .z64 / .v64 / .n64, plain or zipped; CIC chip from the
+  boot code; NTSC / PAL / MPAL from the region code.
+- **Video**: frame buffers in 16 and 32 bit, scaled and resampled to
+  640x480 (640x576 PAL), with the VI's anti-alias, divot, de-dither and
+  gamma filters and interlaced output.
+- **Audio**: AI double buffering, resampled to 48 kHz stereo.
+- **Controllers and saves**: four controllers with Controller Pak or
+  Rumble Pak; EEPROM 4/16 Kbit, SRAM, FlashRAM. `import_save` loads raw
+  save files (`.eeprom`, `.ram`/`.sra`, `.fla`, `.pak`/`.mpk`).
+- Savestates carry the frame on screen; soft reset goes through the
+  pre-NMI warning like the console's button.
+
+## Game Boy Advance
+
+- **System**: ARM7TDMI (`aruannex-arm7` crate, ARM and Thumb) at
+  16.78 MHz with the memory map's wait states and the Game Pak prefetch
+  buffer, four DMA channels (sound FIFO and video capture modes), four
+  timers with cascade, interrupts and the keypad.
+- **No BIOS dump needed**: the BIOS area holds our own short program
+  (exception vectors and the IRQ dispatcher) and the BIOS functions
+  (arithmetic, memory copy, decompression, affine set-up, halt / wait)
+  are implemented from their documentation.
+- **Video**: all six display modes — tiled, affine and bitmap
+  backgrounds, regular and affine sprites, windows, mosaic, alpha
+  blending and brightness effects; 240x160.
+- **Audio**: the four tone / wave / noise channels and the two
+  direct-sound FIFOs, mixed at the console's PWM rate and resampled
+  to 48 kHz stereo.
+- **Cartridges**: .gba plain or zipped; backup memory detected from the
+  game — SRAM, Flash 64 / 128 KiB, EEPROM 512 B / 8 KiB — and the
+  cartridge real-time clock.
+
 ## Usage
 
 ```rust
@@ -87,6 +126,20 @@ let state = nes.save_state();      // nes.load_state(&state)
 let mut snes = aruannex::snes::Snes::load("game.sfc".as_ref())?;
 snes.run_frame();
 let (pixels, width, height) = snes.framebuffer(); // 256/512 x 224/239 (x2 interlaced)
+
+use aruannex::n64::{button as n64b, Inputs as N64Inputs, Pad, N64};
+let mut n64 = N64::load("game.z64".as_ref())?;
+let mut i = N64Inputs::default();
+i.pads[0] = Pad { buttons: n64b::A, x: 0, y: 64, connected: true };
+n64.set_inputs(i);
+n64.run_frame();
+let (pixels, width, height) = n64.framebuffer(); // 640x480 (640x576 PAL)
+
+use aruannex::gba::{button as gbab, Gba, Inputs as GbaInputs};
+let mut gba = Gba::load("game.gba".as_ref())?;
+gba.set_inputs(GbaInputs { keys: gbab::A | gbab::START });
+gba.run_frame();
+let (pixels, width, height) = gba.framebuffer(); // 240x160
 ```
 
 `raw_frame()` gives palette indices with the emphasis bits, for hosts
@@ -100,7 +153,12 @@ cargo build --release
 cargo test --release
 cargo run --release --example testrom -- <test.nes>...
 cargo run --release --example shot -- <game.nes> 600 out.png start@300
+cargo run --release --example gbashot -- <game.gba> 600 out.png start@300
 ```
+
+The GBA test ROMs (jsmolka's gba-tests and FuzzARM) run when present in
+`%LOCALAPPDATA%/AruanNEX/testdata/gba` (`GBA_TEST_DATA`): the ARM, Thumb,
+memory, BIOS, save-type and FuzzARM suites all pass.
 
 The test-ROM suites run when the public nes-test-roms collection is
 present (`NES_TEST_ROMS`, or `%LOCALAPPDATA%/AruanNEX/testdata`), and

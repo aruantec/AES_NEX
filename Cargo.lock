@@ -14,8 +14,10 @@ version = "0.1.0"
 dependencies = [
  "aruannex-6502",
  "aruannex-65816",
+ "aruannex-arm7",
  "aruannex-snap",
  "aruannex-spc700",
+ "aruannex-vr4300",
  "png",
  "zip",
 ]
@@ -36,6 +38,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aruannex-arm7"
+version = "0.1.0"
+dependencies = [
+ "aruannex-snap",
+]
+
+[[package]]
 name = "aruannex-snap"
 version = "0.1.0"
 
@@ -45,6 +54,13 @@ version = "0.1.0"
 dependencies = [
  "aruannex-snap",
  "serde_json",
+]
+
+[[package]]
+name = "aruannex-vr4300"
+version = "0.1.0"
+dependencies = [
+ "aruannex-snap",
 ]
 
 [[package]]
