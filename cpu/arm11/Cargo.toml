@@ -1,0 +1,12 @@
+[package]
+name = "aruannex-arm11"
+version = "0.1.0"
+edition = "2024"
+description = "ARM11 MPCore CPU core (ARMv6K with VFPv2)"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { package = "aruannex-snap", path = "../../snap" }
+
+[dev-dependencies]
+aruan-arm7 = { package = "aruannex-arm7", path = "../arm7tdmi" }

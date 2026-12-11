@@ -68,6 +68,11 @@ pub struct Surface {
     pub mem: Vec<u8>,
     /// Hidden bits, one byte per halfword of `mem` (16-bit coverage, Z).
     pub hidden: Vec<u8>,
+    /// The host-GPU form instead of `mem` / `hidden` (read back from the
+    /// GPU, one word per shadow pixel): 16-bit pixels with their two
+    /// hidden bits at 17:16, 32-bit pixels as the big-endian word, 8-bit
+    /// ones in the low byte.
+    pub words: Vec<u32>,
 }
 
 impl Surface {
@@ -85,6 +90,19 @@ impl Surface {
     #[inline]
     pub fn rgb_cvg(&self, x: u32, y: u32) -> ([u8; 3], u8) {
         let i = (y * self.hi_width() + x) as usize;
+        if !self.words.is_empty() {
+            let mut o = [0u32];
+            self.decode_span(i, &mut o, true);
+            let p = o[0];
+            let c = [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+            let w = self.words[i];
+            let cvg = match self.size {
+                size::B16 => (((w & 1) as u8) << 2) | (w >> 16) as u8 & 3,
+                size::B32 => (w as u8) >> 5,
+                _ => 7,
+            };
+            return (c, cvg);
+        }
         let e = |v: u16| -> u8 {
             let v = (v & 31) as u8;
             (v << 3) | (v >> 2)
@@ -135,6 +153,36 @@ impl Surface {
         }
     }
 
+    /// Shadow pixel (x, y) as stored: (16- / 32- / 8-bit value, its two
+    /// hidden bits).
+    pub fn raw(&self, x: u32, y: u32) -> (u32, u8) {
+        let i = (y * self.hi_width() + x) as usize;
+        if !self.words.is_empty() {
+            let w = self.words[i];
+            return match self.size {
+                size::B16 => (w & 0xFFFF, (w >> 16) as u8 & 3),
+                size::B32 => (w, 0),
+                _ => (w & 0xFF, 0),
+            };
+        }
+        match self.size {
+            size::B16 => (
+                u16::from_be_bytes([self.mem[i * 2], self.mem[i * 2 + 1]]) as u32,
+                self.hidden[i] & 3,
+            ),
+            size::B32 => (
+                u32::from_be_bytes([
+                    self.mem[i * 4],
+                    self.mem[i * 4 + 1],
+                    self.mem[i * 4 + 2],
+                    self.mem[i * 4 + 3],
+                ]),
+                0,
+            ),
+            _ => (self.mem[i] as u32, 0),
+        }
+    }
+
     /// Pixels `base..` of the shadow (as a flat array) into `out`.
     fn decode_span(&self, base: usize, out: &mut [u32], cvg: bool) {
         let n = out.len();
@@ -142,6 +190,29 @@ impl Surface {
             let v = v & 31;
             (v << 3) | (v >> 2)
         };
+        if !self.words.is_empty() {
+            let px = &self.words[base..base + n];
+            match self.size {
+                size::B16 => {
+                    for (o, &w) in out.iter_mut().zip(px) {
+                        let full = cvg && w & 1 != 0 && w >> 16 & 3 == 3;
+                        *o = e(w >> 11) << 16 | e(w >> 6) << 8 | e(w >> 1) | (full as u32) << 24;
+                    }
+                }
+                size::B32 => {
+                    for (o, &w) in out.iter_mut().zip(px) {
+                        let full = cvg && (w as u8) >> 5 == 7;
+                        *o = w >> 8 | (full as u32) << 24;
+                    }
+                }
+                _ => {
+                    for (o, &w) in out.iter_mut().zip(px) {
+                        *o = (w & 0xFF) * 0x01_0101 | (cvg as u32) << 24;
+                    }
+                }
+            }
+            return;
+        }
         match self.size {
             size::B16 => {
                 let px = &self.mem[base * 2..(base + n) * 2];
@@ -179,6 +250,7 @@ impl Surface {
             n,
             mem: Vec::new(),
             hidden: Vec::new(),
+            words: Vec::new(),
         };
         self.grow(rows);
     }
@@ -199,7 +271,10 @@ impl Surface {
 pub struct Shared {
     pub slots: Vec<Mutex<Surface>>,
     /// Jobs of the queued SCAN entries, in order.
-    scans: Mutex<std::collections::VecDeque<ScanJob>>,
+    pub(super) scans: Mutex<std::collections::VecDeque<ScanJob>>,
+    /// The host-GPU drawing side hit a device error: the shadows stopped
+    /// changing and the owner should go back to the software renderer.
+    pub(super) failed: std::sync::atomic::AtomicBool,
     done: AtomicU64,
     /// Time the drawing thread spent drawing (ns).
     pub busy_ns: AtomicU64,
@@ -212,6 +287,7 @@ impl Shared {
         Arc::new(Shared {
             slots: (0..SLOTS).map(|_| Mutex::new(Surface::default())).collect(),
             scans: Mutex::new(std::collections::VecDeque::new()),
+            failed: std::sync::atomic::AtomicBool::new(false),
             done: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
             lock: Mutex::new(()),
@@ -320,7 +396,7 @@ pub fn scale_walk(w: &Walk, n: i32) -> Walk {
 
 /// Entry kinds of the queue to the drawing thread (first word, bits
 /// 63:56).
-mod entry {
+pub(super) mod entry {
     /// A command: (len << 16 | color slot << 8 | Z slot), then `len`
     /// words as the native batch holds them (loads with their bytes).
     pub const CMD: u64 = 1;
@@ -339,7 +415,48 @@ mod entry {
 /// Work on a finished shadow run by the drawing side in queue order
 /// (after every entry queued before it, before any queued after): the
 /// VI's scan-out, with the band pool to spread it over.
-pub type ScanJob = Box<dyn FnOnce(&View, Option<&Arc<Pool>>) + Send>;
+pub type ScanJob = Box<dyn FnOnce(&View, Option<&Arc<Pool>>, Option<&mut dyn HiScan>) + Send>;
+
+/// Everything the upscaled scan-out of a field needs besides the shadow
+/// (vi.rs `scan_out_hi`, which builds it).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanSpec {
+    /// Picture size.
+    pub ow: u32,
+    pub oh: u32,
+    /// Shadow area decoded (fine pixels).
+    pub hc: u32,
+    pub hr: u32,
+    pub n: u32,
+    pub dither: bool,
+    pub resample: bool,
+    pub gamma: bool,
+    pub interlaced: bool,
+    pub field: u32,
+    pub h_ref: i32,
+    pub h_start: i32,
+    pub h_end: i32,
+    pub v_ref: i32,
+    pub v_start: i32,
+    pub v_end: i32,
+    pub x_off: i32,
+    pub x_scale: i32,
+    pub y_off: i32,
+    pub y_scale: i32,
+}
+
+/// A drawing side that keeps its shadows elsewhere (the host GPU): it
+/// scans them out itself, or makes the `Surface` current for a CPU
+/// reader.
+pub trait HiScan {
+    /// The picture of `spec` from the shadow `view` names, `ow` x `oh`
+    /// words into `out` (rows of the other field of an interlaced
+    /// picture undefined). False: it can't (the CPU scan-out runs on the
+    /// `Surface` after `read_back`).
+    fn scan(&mut self, view: &View, spec: &ScanSpec, out: &mut Vec<u32>) -> bool;
+    /// Make `view`'s `Surface` hold the shadow.
+    fn read_back(&mut self, view: &View);
+}
 
 /// Rows of a shadow per band stripe.
 pub(super) const STRIPE: u32 = 16;
@@ -649,7 +766,7 @@ impl Engine {
                                     y0,
                                     step: (w0 >> 8) as u32 & 0xFF,
                                 };
-                                job(&view, self.pool.as_ref());
+                                job(&view, self.pool.as_ref(), None);
                             }
                             i += 2;
                         } else if kind == entry::BIND {
@@ -665,6 +782,58 @@ impl Engine {
             }
         }
         self.run_ops(&ops);
+    }
+}
+
+/// The drawing side: the software bands (`Engine`) or the host GPU
+/// (`gpu::GpuEngine`), behind the same entries.
+pub(super) enum Drawer {
+    Cpu(Engine),
+    Gpu(super::gpu::GpuEngine),
+}
+
+impl Drawer {
+    fn command(&mut self, cs: u8, zs: u8, cmd: &[u64], tex: Option<&Texels>) {
+        match self {
+            Drawer::Cpu(e) => e.command(cs, zs, cmd, tex),
+            Drawer::Gpu(g) => g.command(cs, zs, cmd, tex),
+        }
+    }
+
+    fn seed(&mut self, slot: usize, off: u32, mem: &[u8], hid: &[u8]) {
+        match self {
+            Drawer::Cpu(e) => e.seed(slot, off, mem, hid),
+            Drawer::Gpu(g) => g.seed(slot, off, mem, hid),
+        }
+    }
+
+    fn bind(&mut self, slot: usize, addr: u32, width: u32, sz: u8, rows: u32) {
+        match self {
+            Drawer::Cpu(e) => e.bind(slot, addr, width, sz, rows),
+            Drawer::Gpu(g) => g.bind(slot, addr, width, sz, rows),
+        }
+    }
+
+    fn drop_slot(&mut self, slot: usize) {
+        match self {
+            Drawer::Cpu(e) => e.drop_slot(slot),
+            Drawer::Gpu(g) => g.drop_slot(slot),
+        }
+    }
+
+    fn run_batches(&mut self, batches: &[Vec<u64>]) {
+        match self {
+            Drawer::Cpu(e) => e.run_batches(batches),
+            Drawer::Gpu(g) => g.run_batches(batches),
+        }
+    }
+
+    /// Run `job` on the shadow `view` names now (in line).
+    fn scan(&mut self, view: &View, job: ScanJob) {
+        match self {
+            Drawer::Cpu(e) => job(view, e.pool.as_ref(), None),
+            Drawer::Gpu(g) => g.scan(view, job),
+        }
     }
 }
 
@@ -909,7 +1078,7 @@ fn draw(r: &mut Raster, id: u8, cmd: &[u64], c: SurfView, z: Option<SurfView>, s
 
 /// S / T range (s10.5) a native 1/2-cycle texture rectangle samples:
 /// [s min, s max, t min, t max].
-fn rect_st_range(cmd: &[u64], flip: bool) -> [i32; 4] {
+pub(super) fn rect_st_range(cmd: &[u64], flip: bool) -> [i32; 4] {
     let [xh, yh, xl, yl, _, s, t, dsdx, dtdy] = Raster::tex_rect_fields(cmd);
     // Pixels from the origin's column / row to the last one covered.
     let cols = ((xl + 3) >> 2) - (xh >> 2) - 1;
@@ -1147,7 +1316,7 @@ pub struct Hi {
     /// VI fields seen.
     field: u64,
     /// In line: the drawing side itself.
-    engine: Option<Box<Engine>>,
+    engine: Option<Box<Drawer>>,
     thread: Option<Thread>,
     batch: Vec<u64>,
     sent: u64,
@@ -1155,6 +1324,8 @@ pub struct Hi {
     slots: (u8, u8),
     /// Texture image address (for `stats.fb_loads`).
     tex: u32,
+    /// The drawing side is the host GPU.
+    gpu: bool,
     pub stats: HiStats,
 }
 
@@ -1181,7 +1352,13 @@ impl Hi {
     /// Shadows at `n` times the native size, starting from `native`'s
     /// state; drawn on a thread of their own when `threaded`, with
     /// `helpers` band threads besides it.
-    pub fn new(native: &Raster, n: u32, threaded: bool, helpers: usize) -> Hi {
+    pub fn new(
+        native: &Raster,
+        n: u32,
+        threaded: bool,
+        helpers: usize,
+        gpu: Option<Arc<super::gpu::Core>>,
+    ) -> Hi {
         let shared = Shared::new();
         let mut hi = Hi {
             n,
@@ -1198,13 +1375,18 @@ impl Hi {
             sent: 0,
             slots: (NONE, NONE),
             tex: 0,
+            gpu: gpu.is_some(),
             stats: HiStats::default(),
         };
+        let make = |shared: Arc<Shared>, helpers: usize| match gpu {
+            Some(core) => Drawer::Gpu(super::gpu::GpuEngine::new(core, native, n, shared, helpers)),
+            None => Drawer::Cpu(Engine::new(native, n, shared, helpers)),
+        };
         if !threaded {
-            hi.engine = Some(Box::new(Engine::new(native, n, shared, 0)));
+            hi.engine = Some(Box::new(make(shared, 0)));
             return hi;
         }
-        let mut engine = Engine::new(native, n, shared.clone(), helpers);
+        let mut engine = make(shared.clone(), helpers);
         let (tx, rx) = mpsc::channel::<Vec<u64>>();
         let (back_tx, back) = mpsc::channel::<Vec<u64>>();
         let handle = std::thread::Builder::new()
@@ -1243,6 +1425,12 @@ impl Hi {
             handle: Some(handle),
         });
         hi
+    }
+
+    /// The host-GPU drawing side failed (device error): switch back to
+    /// the software renderer.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
     }
 
     /// Time the drawing thread spent drawing (ns).
@@ -1598,6 +1786,42 @@ impl Hi {
         rows: u32,
         fetch: &mut dyn FnMut(u32, u32) -> Native<'r>,
     ) -> Option<View> {
+        if self.gpu {
+            // The shadow lives on the GPU: a (no-op) scan reads it back
+            // in queue order.
+            let (slot, x0, y0, step) = self.locate(origin, width, bpp32, rows, fetch)?;
+            let job: ScanJob = Box::new(|v, _, gpu| {
+                if let Some(g) = gpu {
+                    g.read_back(v);
+                }
+            });
+
+            if let Some(e) = self.engine.as_mut() {
+                let view = View {
+                    shared: self.shared.clone(),
+                    slot,
+                    x0,
+                    y0,
+                    step,
+                };
+                e.scan(&view, job);
+            } else {
+                self.shared.scans.lock().unwrap().push_back(job);
+                self.put(&[
+                    entry::SCAN << 56 | (step as u64) << 8 | slot as u64,
+                    (x0 as u64) << 32 | y0 as u64,
+                ]);
+                self.flush();
+                self.shared.wait_for(self.sent);
+            }
+            return Some(View {
+                shared: self.shared.clone(),
+                slot,
+                x0,
+                y0,
+                step,
+            });
+        }
         let (slot, x0, y0, step) = self.locate(origin, width, bpp32, rows, fetch)?;
         let last = self.metas[slot].unwrap().last;
         self.flush();
@@ -1628,7 +1852,7 @@ impl Hi {
         job: ScanJob,
     ) -> Option<u64> {
         let (slot, x0, y0, step) = self.locate(origin, width, bpp32, rows, fetch)?;
-        if let Some(e) = self.engine.as_ref() {
+        if let Some(e) = self.engine.as_mut() {
             let view = View {
                 shared: self.shared.clone(),
                 slot,
@@ -1636,7 +1860,7 @@ impl Hi {
                 y0,
                 step,
             };
-            job(&view, e.pool.as_ref());
+            e.scan(&view, job);
             return Some(0);
         }
         self.shared.scans.lock().unwrap().push_back(job);

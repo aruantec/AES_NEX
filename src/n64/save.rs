@@ -429,9 +429,25 @@ pub fn blank_mempak() -> Vec<u8> {
     m
 }
 
+/// A Controller Pak holds notes: its note table (pages 3-4, 16 entries
+/// of 32 bytes) has an entry. A blank or freshly formatted pak's table
+/// is all zeros.
+pub fn mempak_in_use(pak: &[u8]) -> bool {
+    pak.get(0x300..0x500).is_some_and(|t| t.chunks(32).any(|e| e.iter().any(|&b| b != 0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mempak_in_use_reads_the_note_table() {
+        let mut m = blank_mempak();
+        assert!(!mempak_in_use(&m));
+        // A note: game code + publisher in entry 2.
+        m[0x340..0x344].copy_from_slice(b"NKTE");
+        assert!(mempak_in_use(&m));
+    }
 
     #[test]
     fn blank_mempak_checksums() {

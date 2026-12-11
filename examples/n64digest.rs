@@ -48,6 +48,11 @@ fn main() {
             }
         };
         n.set_upscale(up);
+        if std::env::var("RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("gpu")) {
+            n.set_renderer(aruannex::n64::Renderer::Gpu)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+
         if std::env::var("PIPELINED").is_ok_and(|v| v == "0") {
             n.set_pipelined_scan_out(false);
         }

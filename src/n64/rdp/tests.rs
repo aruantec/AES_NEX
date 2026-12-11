@@ -1776,3 +1776,7 @@ fn antialiased_sliver_cannot_take_a_covered_pixel() {
         assert_eq!(r.px32(3, y) >> 8, 0xFF0000, "(3,{y}) untouched");
     }
 }
+
+#[cfg(feature = "host-gpu")]
+#[path = "gpu_tests.rs"]
+mod gpu_tests;

@@ -7,6 +7,11 @@
 //! one to [`Raster`], which holds every piece of drawing state and only
 //! borrows RDRAM while it runs.
 
+#[cfg(feature = "host-gpu")]
+pub mod gpu;
+#[cfg(not(feature = "host-gpu"))]
+#[path = "gpu_stub.rs"]
+pub mod gpu;
 mod hires;
 mod pixel;
 mod raster;
@@ -24,7 +29,7 @@ use super::mem::{Rdram, intr};
 use aruan_snap::{Reader, Result, Writer};
 
 pub use pixel::{coverage16, z_compress, z_decompress};
-pub use hires::{HiStats, ScanJob, Surface, View};
+pub use hires::{HiScan, HiStats, ScanJob, ScanSpec, Surface, View};
 pub use raster::{Raster, Stats, command_name, command_words};
 pub use state::{Combine, Image, Modes, Rgba, Scissor, Tile, cycle, fmt, size};
 
@@ -41,6 +46,18 @@ pub mod status {
     pub const DMA_BUSY: u32 = 1 << 8;
     pub const END_VALID: u32 = 1 << 9;
     pub const START_VALID: u32 = 1 << 10;
+}
+
+/// Who draws the upscaled shadows (`Rdp::set_renderer`). RDRAM is always
+/// drawn by the software rasterizer (bit-exact; games read it back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Renderer {
+    /// The software shadow drawing (the reference).
+    #[default]
+    Software,
+    /// The host GPU (`gpu`, wgpu): the shadows' cost barely grows with
+    /// the scale.
+    Gpu,
 }
 
 /// Longest command: shaded, textured, Z-buffered triangle.
@@ -153,6 +170,9 @@ pub struct Rdp {
     hi_watch: (u32, u32),
     /// Host threads the core may keep busy (`threads::split`).
     threads: usize,
+    /// Who draws the shadows, and the GPU while it is that.
+    renderer: Renderer,
+    gpu: Option<std::sync::Arc<gpu::Core>>,
 }
 
 impl Default for Rdp {
@@ -238,7 +258,13 @@ impl Rdp {
         self.sync();
         self.hi = None;
         self.hi_watch = (u32::MAX, 0);
-        let split = super::threads::split(self.threads, n);
+        let mut split = super::threads::split(self.threads, n);
+        let gpu = if n > 1 { self.gpu.clone() } else { None };
+        if gpu.is_some() {
+            // The shadows are drawn on the GPU: the native bands keep the
+            // 1x share; the drawing side's helpers only scan out.
+            split.native_helpers = super::threads::split(self.threads, 1).native_helpers;
+        }
         // SAFETY: synced: the worker is idle.
         let raster = unsafe { &mut *self.raster };
         raster.pool = (self.worker.is_some() && split.native_helpers > 0)
@@ -251,7 +277,50 @@ impl Rdp {
                 n,
                 threaded,
                 split.hires_helpers,
+                gpu,
             )));
+        }
+    }
+
+    /// Draw the upscaled shadows on the host GPU or in software. Err
+    /// (and the software renderer stays) when there is no usable GPU
+    /// (`N64_GPU=off` simulates that). A device error later switches
+    /// back to software by itself. The shadows start over from the
+    /// native pixels.
+    pub fn set_renderer(&mut self, r: Renderer) -> std::result::Result<(), String> {
+        match r {
+            Renderer::Software => {
+                self.renderer = Renderer::Software;
+                self.gpu = None;
+            }
+            Renderer::Gpu => {
+                let core = gpu::open()?;
+                self.renderer = Renderer::Gpu;
+                self.gpu = Some(core);
+            }
+        }
+        let n = self.upscale();
+        self.set_upscale(n);
+        Ok(())
+    }
+
+    /// The renderer in use for the shadows.
+    pub fn renderer(&self) -> Renderer {
+        self.renderer
+    }
+
+    /// The GPU adapter's name while the GPU renderer is on.
+    pub fn gpu_adapter(&self) -> Option<String> {
+        self.gpu.as_ref().map(|c| gpu::adapter_name(c))
+    }
+
+    /// After a GPU device error: back to the software renderer.
+    fn check_gpu(&mut self) {
+        if self.hi.as_ref().is_some_and(|h| h.failed()) {
+            self.renderer = Renderer::Software;
+            self.gpu = None;
+            let n = self.upscale();
+            self.set_upscale(n);
         }
     }
 
@@ -311,6 +380,7 @@ impl Rdp {
         rdram: &Rdram,
         job: ScanJob,
     ) -> Option<u64> {
+        self.check_gpu();
         let mut hi = self.hi.take()?;
         let v = {
             let mut fetch = |lo: u32, hi: u32| {
@@ -533,6 +603,8 @@ impl Rdp {
             hi: None,
             hi_watch: (u32::MAX, 0),
             threads: crate::n64::threads::default_threads(),
+            renderer: Renderer::Software,
+            gpu: None,
         }
     }
 

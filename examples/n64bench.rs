@@ -4,7 +4,9 @@
 //! on the interpreter instead of the recompiler, UPSCALE=<n> renders at n
 //! times the native resolution ("rdp-hires" = the upscaled drawing),
 //! RSP_INTERP=1 interprets the RSP instruction by instruction,
-//! N64_THREADS=<n> sets the host thread budget (`N64::set_threads`).
+//! N64_THREADS=<n> sets the host thread budget (`N64::set_threads`),
+//! RENDERER=gpu draws the upscaled pictures on the host GPU, SKIP=<n>
+//! runs n frames before timing starts.
 use aruannex::n64::N64;
 
 fn main() {
@@ -60,6 +62,32 @@ fn bench(path: &std::path::Path, frames: u64) {
     if let Some(k) = std::env::var("UPSCALE").ok().and_then(|s| s.parse().ok()) {
         n.set_upscale(k);
     }
+    if std::env::var("RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("gpu")) {
+        if let Some(d) = std::env::var_os("N64_GPU_CACHE") {
+            aruannex::n64::rdp::gpu::set_cache_dir(Some(d.into()));
+        }
+        match n.set_renderer(aruannex::n64::Renderer::Gpu) {
+            Ok(()) => println!(
+                "  gpu: {}, kernels built in {:.1} ms",
+                n.gpu_adapter().unwrap_or_default(),
+                aruannex::n64::rdp::gpu::pipeline_time().unwrap_or_default().as_secs_f64() * 1e3
+            ),
+
+            Err(e) => println!("  gpu unavailable: {e}"),
+        }
+    }
+    let skip: u64 = std::env::var("SKIP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    for _ in 0..skip {
+        n.run_frame();
+        n.take_audio();
+    }
+    n.sync_rdp();
+    n.bus.prof = Default::default();
+    n.bus.rdp.wait_ns = 0;
+    n.bus.rdp.busy_ns = 0;
+    n.bus.rdp.waits = 0;
+    let hi0 = n.bus.rdp.hi_busy_ns();
+
     let i0 = n.cpu.instret;
     let c0 = aruannex::n64::threads::process_cpu_ns();
     let t = std::time::Instant::now();
@@ -101,7 +129,8 @@ fn bench(path: &std::path::Path, frames: u64) {
             0.0
         },
         n.bus.rdp.waits,
-        ms(s(n.bus.rdp.hi_busy_ns()))
+        ms(s(n.bus.rdp.hi_busy_ns() - hi0))
+
     );
     println!(
         "  {frames} frames in {el:.2}s: {:.1} fps ({:.2}x real time), {} threads, {:.1} cores busy",

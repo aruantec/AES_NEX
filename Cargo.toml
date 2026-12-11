@@ -2,11 +2,11 @@
 name = "aruannex"
 version = "0.1.0"
 edition = "2024"
-description = "Nintendo console emulator cores (NES, SNES, N64, GBA) — standalone library, written from public hardware documentation"
+description = "Nintendo console emulator cores (NES, SNES, N64, GBA, 3DS) — standalone library, written from public hardware documentation"
 license = "MIT"
 
 [workspace]
-members = ["cpu/m6502", "cpu/w65816", "cpu/spc700", "cpu/vr4300", "cpu/arm7tdmi", "snap"]
+members = ["cpu/m6502", "cpu/w65816", "cpu/spc700", "cpu/vr4300", "cpu/arm7tdmi", "cpu/arm11", "snap"]
 
 [dependencies]
 aruan-6502 = { package = "aruannex-6502", path = "cpu/m6502" }
@@ -15,7 +15,21 @@ aruan-65816 = { package = "aruannex-65816", path = "cpu/w65816" }
 aruan-spc700 = { package = "aruannex-spc700", path = "cpu/spc700" }
 aruan-vr4300 = { package = "aruannex-vr4300", path = "cpu/vr4300" }
 aruan-arm7 = { package = "aruannex-arm7", path = "cpu/arm7tdmi" }
+aruan-arm11 = { package = "aruannex-arm11", path = "cpu/arm11" }
 zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# The 3DS host-GPU renderer (`n3ds::gpu::host`). Same wgpu as AES, so the
+# front end links one copy.
+wgpu = { version = "30.0.1", optional = true }
+
+# DX12 shader compiles through the statically linked DXC (much faster
+# than FXC for the big fragment shader; nothing extra to ship).
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0.1", optional = true, features = ["static-dxc"] }
+
+[features]
+default = ["host-gpu"]
+host-gpu = ["dep:wgpu"]
 
 [dev-dependencies]
 png = "0.17"
@@ -27,3 +41,16 @@ codegen-units = 1
 # The test ROMs run millions of instructions.
 [profile.test]
 opt-level = 3
+
+# These drive the host-GPU renderer directly.
+[[example]]
+name = "n3dspipes"
+required-features = ["host-gpu"]
+
+[[test]]
+name = "n3ds_gpu_host"
+required-features = ["host-gpu"]
+
+[[test]]
+name = "n3ds_gpu_games"
+required-features = ["host-gpu"]

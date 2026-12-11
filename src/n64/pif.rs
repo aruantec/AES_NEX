@@ -49,6 +49,34 @@ pub enum Accessory {
     RumblePak,
 }
 
+impl Accessory {
+    /// Savestate / settings code.
+    pub fn code(self) -> u8 {
+        match self {
+            Accessory::None => 0,
+            Accessory::ControllerPak => 1,
+            Accessory::RumblePak => 2,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Option<Accessory> {
+        Some(match c {
+            0 => Accessory::None,
+            1 => Accessory::ControllerPak,
+            2 => Accessory::RumblePak,
+            _ => return None,
+        })
+    }
+}
+
+/// Rumble Pak address regions (the address's top two bits): the
+/// identify/unlock register and the motor register. Below 0x8000 the
+/// pak has nothing to read.
+const RUMBLE_ID: std::ops::Range<usize> = 0x8000..0xC000;
+const RUMBLE_MOTOR: usize = 0xC000;
+/// The identify value: written to unlock, read back while unlocked.
+const RUMBLE_UNLOCK: u8 = 0x80;
+
 pub struct Pif {
     pub ram: [u8; 64],
     pub pads: [Pad; 4],
@@ -59,6 +87,24 @@ pub struct Pif {
     /// Rumble motor state per port.
     pub rumble: [bool; 4],
     rumble_probe: [u8; 4],
+    /// A pak went in since the last Info command (status 3 once, so
+    /// the game re-identifies it).
+    inserted: [bool; 4],
+    /// The previous accessory command had a bad address check.
+    crc_error: [bool; 4],
+    /// Motor time: when it last turned on (or the frame began), and the
+    /// on-time already counted in this frame, in CPU cycles.
+    motor_since: [u64; 4],
+    on_cycles: [u64; 4],
+    frame_start: u64,
+    /// Share of the last frame each motor was on (0..1).
+    duty: [f32; 4],
+    /// Bus time of the joybus frame being run.
+    now: u64,
+    /// Rumble Pak unlocks (0x80 written to the identify region) and
+    /// motor starts per port (debug, not in savestates).
+    pub unlocks: [u32; 4],
+    pub motor_starts: [u32; 4],
     /// CIC challenges answered (debug).
     pub challenges: u64,
 }
@@ -81,6 +127,15 @@ impl Pif {
             paks_dirty: false,
             rumble: [false; 4],
             rumble_probe: [0; 4],
+            inserted: [false; 4],
+            crc_error: [false; 4],
+            motor_since: [0; 4],
+            on_cycles: [0; 4],
+            frame_start: 0,
+            duty: [0.0; 4],
+            now: 0,
+            unlocks: [0; 4],
+            motor_starts: [0; 4],
             challenges: 0,
         }
     }
@@ -134,12 +189,78 @@ impl Pif {
         }
     }
 
+    /// Plug an accessory into a port (at bus time `now`). A change pulls
+    /// the old one out: a Rumble Pak's motor stops and it comes back
+    /// locked; the Controller Pak's contents stay as they are whatever is
+    /// plugged in instead. The next Info command reports the new pak as
+    /// just inserted (status 3), which makes the game identify it again.
+    pub fn set_accessory(&mut self, port: usize, a: Accessory, now: u64) {
+        if port >= 4 || self.accessory[port] == a {
+            return;
+        }
+        self.now = now;
+        self.set_motor(port, false);
+        self.rumble_probe[port] = 0;
+        self.accessory[port] = a;
+        self.inserted[port] = a != Accessory::None;
+    }
+
+    /// The pak in `port` was there all along (plugged before power-on):
+    /// no insertion to report.
+    pub fn settle(&mut self, port: usize) {
+        if let Some(i) = self.inserted.get_mut(port) {
+            *i = false;
+        }
+    }
+
+    fn set_motor(&mut self, port: usize, on: bool) {
+        if on == self.rumble[port] {
+            return;
+        }
+        if on {
+            self.motor_starts[port] += 1;
+            self.motor_since[port] = self.now;
+        } else {
+            self.on_cycles[port] += self.now.saturating_sub(self.motor_since[port]);
+        }
+        self.rumble[port] = on;
+    }
+
+    /// Close the motor bookkeeping at the end of a frame: `duty` becomes
+    /// the share of the frame each motor was on, so short pulses inside a
+    /// frame are not lost between host polls.
+    pub fn end_frame(&mut self, now: u64) {
+        let span = now.saturating_sub(self.frame_start);
+        for p in 0..4 {
+            let mut on = self.on_cycles[p];
+            if self.rumble[p] {
+                on += now.saturating_sub(self.motor_since[p]);
+            }
+            self.duty[p] = if span > 0 {
+                (on as f64 / span as f64).min(1.0) as f32
+            } else if self.rumble[p] {
+                1.0
+            } else {
+                0.0
+            };
+            self.on_cycles[p] = 0;
+            self.motor_since[p] = now;
+        }
+        self.frame_start = now;
+    }
+
+    /// Share of the last frame the port's Rumble Pak motor was on.
+    pub fn rumble_duty(&self, port: usize) -> f32 {
+        self.duty.get(port).copied().unwrap_or(0.0)
+    }
+
     /// Run the joybus frame in RAM (on the SI read that follows a
-    /// command write with bit 0 set).
-    pub fn run_joybus(&mut self, save: &mut SaveMem) {
+    /// command write with bit 0 set) at bus time `now`.
+    pub fn run_joybus(&mut self, save: &mut SaveMem, now: u64) {
         if self.ram[0x3F] & 0x01 == 0 {
             return;
         }
+        self.now = now;
         let mut i = 0usize;
         let mut ch = 0usize;
         while i < 63 && ch < 5 {
@@ -194,15 +315,27 @@ impl Pif {
         if !pad.connected || cmd.is_empty() {
             return None;
         }
+        if cmd[0] != 0x01 && std::env::var_os("N64_LOG_PAK").is_some() {
+            eprintln!("pak port {port}: {:02X?}", &cmd[..cmd.len().min(4)]);
+        }
         match cmd[0] {
             0x00 | 0xFF => {
                 out[0] = 0x05;
                 out[1] = 0x00;
-                out[2] = if self.accessory[port] == Accessory::None {
+                // Bits 0-1: 1 = pak in, 2 = none, 3 = inserted since the
+                // last Info; bit 2 = the previous command's address check
+                // failed.
+                let mut st = if self.accessory[port] == Accessory::None {
                     0x02
+                } else if std::mem::take(&mut self.inserted[port]) {
+                    0x03
                 } else {
                     0x01
                 };
+                if std::mem::take(&mut self.crc_error[port]) {
+                    st |= 0x04;
+                }
+                out[2] = st;
                 Some(3)
             }
             0x01 => {
@@ -215,6 +348,7 @@ impl Pif {
                 let raw = u16::from_be_bytes([cmd[1], cmd[2]]);
                 let addr = (raw & !0x1F) as usize;
                 let ok = address_crc(raw) == (raw & 0x1F) as u8;
+                self.crc_error[port] = !ok && self.accessory[port] != Accessory::None;
                 match self.accessory[port] {
                     Accessory::ControllerPak if ok => {
                         if addr < MEMPAK_SIZE {
@@ -225,19 +359,23 @@ impl Pif {
                         out[32] = data_crc(&out[..32]);
                     }
                     Accessory::RumblePak if ok => {
-                        let v = if (0x8000..0x9000).contains(&addr)
-                            && self.rumble_probe[port] == 0x80
-                        {
-                            0x80
+                        // Identify region: 0x80 while unlocked, else 0;
+                        // motor region: odd = running.
+                        let v = if RUMBLE_ID.contains(&addr) {
+                            if self.rumble_probe[port] == RUMBLE_UNLOCK { RUMBLE_UNLOCK } else { 0x00 }
+                        } else if addr >= RUMBLE_MOTOR {
+                            self.rumble[port] as u8
                         } else {
                             0x00
                         };
                         out[..32].fill(v);
                         out[32] = data_crc(&out[..32]);
                     }
+                    // Nothing answers (no pak, or a bad address check):
+                    // zeros with the complemented CRC.
                     _ => {
                         out[..32].fill(0);
-                        out[32] = 0xFF;
+                        out[32] = !data_crc(&out[..32]);
                     }
                 }
                 Some(33)
@@ -247,6 +385,7 @@ impl Pif {
                 let addr = (raw & !0x1F) as usize;
                 let data = &cmd[3..35];
                 let ok = address_crc(raw) == (raw & 0x1F) as u8;
+                self.crc_error[port] = !ok && self.accessory[port] != Accessory::None;
                 match self.accessory[port] {
                     Accessory::ControllerPak if ok => {
                         if addr < MEMPAK_SIZE {
@@ -256,14 +395,21 @@ impl Pif {
                         out[0] = data_crc(data);
                     }
                     Accessory::RumblePak if ok => {
-                        if (0x8000..0x9000).contains(&addr) {
+                        // 0x80 unlocks the pak, any other value locks
+                        // it; the motor follows the low bit.
+                        if RUMBLE_ID.contains(&addr) {
                             self.rumble_probe[port] = data[31];
-                        } else if (0xC000..0xD000).contains(&addr) {
-                            self.rumble[port] = data[31] & 1 != 0;
+                            if data[31] == RUMBLE_UNLOCK {
+                                self.unlocks[port] += 1;
+                            }
+                        } else if addr >= RUMBLE_MOTOR {
+                            self.set_motor(port, data[31] & 1 != 0);
                         }
                         out[0] = data_crc(data);
                     }
-                    _ => out[0] = 0xFF,
+                    // The write goes nowhere: the CRC comes back
+                    // complemented.
+                    _ => out[0] = !data_crc(data),
                 }
                 Some(1)
             }
@@ -292,6 +438,53 @@ impl Pif {
             self.rumble_probe[i] = r.u8()?;
         }
         Ok(())
+    }
+
+    /// Accessory state added after the first state format (appended at
+    /// the end of the machine state): which pak is in each port and the
+    /// motor bookkeeping.
+    pub fn save_ext(&self, w: &mut Writer) {
+        for p in 0..4 {
+            w.u8(self.accessory[p].code());
+            w.bool(self.inserted[p]);
+            w.bool(self.crc_error[p]);
+            w.u64(self.motor_since[p]);
+            w.u64(self.on_cycles[p]);
+            w.u32(self.duty[p].to_bits());
+        }
+        w.u64(self.frame_start);
+    }
+
+    pub fn load_ext(&mut self, r: &mut Reader) -> SnapResult<()> {
+        for p in 0..4 {
+            let code = r.u8()?;
+            if let Some(a) = Accessory::from_code(code) {
+                self.accessory[p] = a;
+            }
+            self.inserted[p] = r.bool()?;
+            self.crc_error[p] = r.bool()?;
+            self.motor_since[p] = r.u64()?;
+            self.on_cycles[p] = r.u64()?;
+            self.duty[p] = f32::from_bits(r.u32()?);
+        }
+        self.frame_start = r.u64()?;
+        Ok(())
+    }
+
+    /// A state from before `save_ext`: the accessories stay as the host
+    /// set them; the motor bookkeeping starts over at `now`.
+    pub fn reset_ext(&mut self, now: u64) {
+        self.inserted = [false; 4];
+        self.crc_error = [false; 4];
+        self.motor_since = [now; 4];
+        self.on_cycles = [0; 4];
+        self.frame_start = now;
+        self.duty = [0.0; 4];
+        for p in 0..4 {
+            if self.accessory[p] != Accessory::RumblePak {
+                self.rumble[p] = false;
+            }
+        }
     }
 }
 
@@ -415,7 +608,7 @@ mod tests {
         ];
         p.ram[..frame.len()].copy_from_slice(&frame);
         p.ram[0x3F] = 0x01;
-        p.run_joybus(&mut s);
+        p.run_joybus(&mut s, 0);
         assert_eq!(&p.ram[3..7], &[0x90, 0x00, 10, 0xFB]);
         assert_eq!(p.ram[8] & 0x80, 0x80);
         assert_eq!(&p.ram[19..22], &[0x00, 0x80, 0x00]);
@@ -435,5 +628,192 @@ mod tests {
         p.controller(0, &r, &mut out);
         assert_eq!(&out[..32], &cmd[3..]);
         let _ = &mut s;
+    }
+
+    /// The 16-bit accessory address with its 5-bit check.
+    fn addr(a: u16) -> [u8; 2] {
+        (a | address_crc(a) as u16).to_be_bytes()
+    }
+
+    fn write(p: &mut Pif, port: usize, a: u16, fill: u8) -> u8 {
+        let [h, l] = addr(a);
+        let mut cmd = vec![0x03, h, l];
+        cmd.extend([fill; 32]);
+        let mut out = [0u8; 64];
+        assert_eq!(p.controller(port, &cmd, &mut out), Some(1));
+        out[0]
+    }
+
+    fn read(p: &mut Pif, port: usize, a: u16) -> [u8; 33] {
+        let [h, l] = addr(a);
+        let mut out = [0u8; 64];
+        assert_eq!(p.controller(port, &[0x02, h, l], &mut out), Some(33));
+        out[..33].try_into().unwrap()
+    }
+
+    fn status(p: &mut Pif, port: usize) -> u8 {
+        let mut out = [0u8; 64];
+        p.controller(port, &[0x00], &mut out);
+        out[2]
+    }
+
+    fn rumble_pif() -> Pif {
+        let mut p = Pif::new();
+        p.set_accessory(0, Accessory::RumblePak, 0);
+        p
+    }
+
+    /// The identify sequence: 0xFE locks the pak (reads 0), 0x80 unlocks
+    /// it (reads 0x80) anywhere in 0x8000-0xBFFF, with a correct CRC.
+    #[test]
+    fn rumble_pak_identifies_after_unlock() {
+        let mut p = rumble_pif();
+        assert_eq!(write(&mut p, 0, 0x8000, 0xFE), data_crc(&[0xFE; 32]));
+        let r = read(&mut p, 0, 0x8000);
+        assert_eq!(&r[..32], &[0u8; 32]);
+        assert_eq!(r[32], data_crc(&[0; 32]));
+        write(&mut p, 0, 0x8000, 0x80);
+        for a in [0x8000u16, 0x8FE0, 0xBFE0] {
+            let r = read(&mut p, 0, a);
+            assert_eq!(&r[..32], &[0x80u8; 32], "{a:04X}");
+            assert_eq!(r[32], data_crc(&[0x80; 32]));
+        }
+        // Below the identify region there is nothing to read.
+        assert_eq!(&read(&mut p, 0, 0x0000)[..32], &[0u8; 32]);
+        // A Controller Pak never reads 0x80 there: games tell them apart.
+        let mut c = Pif::new();
+        write(&mut c, 0, 0x8000, 0x80);
+        assert_eq!(&read(&mut c, 0, 0x8000)[..32], &[0u8; 32]);
+    }
+
+    /// Motor region 0xC000-0xFFFF: odd = on, even = off; reads report it.
+    #[test]
+    fn rumble_motor_follows_writes() {
+        let mut p = rumble_pif();
+        write(&mut p, 0, 0x8000, 0x80);
+        write(&mut p, 0, 0xC000, 0x01);
+        assert!(p.rumble[0]);
+        assert_eq!(&read(&mut p, 0, 0xC000)[..32], &[0x01u8; 32]);
+        write(&mut p, 0, 0xFFE0, 0x00);
+        assert!(!p.rumble[0]);
+        assert_eq!(&read(&mut p, 0, 0xC000)[..32], &[0u8; 32]);
+        // Other ports are untouched.
+        assert_eq!(p.rumble, [false; 4]);
+    }
+
+    /// Duty = share of the frame the motor ran, pulses inside a frame
+    /// included; a motor left on runs the whole next frame.
+    #[test]
+    fn rumble_duty_counts_pulses_within_a_frame() {
+        let mut p = rumble_pif();
+        p.end_frame(1000);
+        p.now = 1100;
+        write(&mut p, 0, 0xC000, 1);
+        p.now = 1350;
+        write(&mut p, 0, 0xC000, 0);
+        p.now = 1500;
+        write(&mut p, 0, 0xC000, 1);
+        p.now = 1750;
+        write(&mut p, 0, 0xC000, 0);
+        p.end_frame(2000);
+        assert!((p.rumble_duty(0) - 0.5).abs() < 1e-6, "{}", p.rumble_duty(0));
+        p.now = 2000;
+        write(&mut p, 0, 0xC000, 1);
+        p.end_frame(3000);
+        assert_eq!(p.rumble_duty(0), 1.0);
+        p.end_frame(4000);
+        assert_eq!(p.rumble_duty(0), 1.0);
+        p.now = 4000;
+        write(&mut p, 0, 0xC000, 0);
+        p.end_frame(5000);
+        assert_eq!(p.rumble_duty(0), 0.0);
+        assert_eq!(p.rumble_duty(1), 0.0);
+    }
+
+    /// No pak, or a bad address check: zeros with the complemented CRC
+    /// on reads, the complemented data CRC on writes, and the address
+    /// error shows in the next status.
+    #[test]
+    fn nothing_answers_with_complemented_crcs() {
+        let mut p = Pif::new();
+        p.set_accessory(0, Accessory::None, 0);
+        let r = read(&mut p, 0, 0x0100);
+        assert_eq!((&r[..32], r[32]), (&[0u8; 32][..], 0xFF));
+        assert_eq!(write(&mut p, 0, 0x0100, 0x42), !data_crc(&[0x42; 32]));
+        assert_eq!(status(&mut p, 0), 0x02);
+
+        let mut p = Pif::new();
+        let mut cmd = vec![0x03, 0x01, 0x00 | 0x1F];
+        cmd.extend([0x42; 32]);
+        let mut out = [0u8; 64];
+        p.controller(0, &cmd, &mut out);
+        assert_eq!(out[0], !data_crc(&[0x42; 32]));
+        assert_eq!(p.paks[0][0x100], blank_mempak()[0x100], "bad address must not write");
+        assert_eq!(status(&mut p, 0), 0x05);
+        assert_eq!(status(&mut p, 0), 0x01);
+    }
+
+    /// Switching to a Rumble Pak and back keeps the Controller Pak's
+    /// contents; each change reports the new pak as inserted once and
+    /// stops the motor.
+    #[test]
+    fn switching_accessories_keeps_controller_pak_data() {
+        let mut p = Pif::new();
+        assert_eq!(status(&mut p, 0), 0x01);
+        write(&mut p, 0, 0x0300, 0x5A);
+        p.set_accessory(0, Accessory::RumblePak, 10);
+        assert_eq!(status(&mut p, 0), 0x03);
+        assert_eq!(status(&mut p, 0), 0x01);
+        write(&mut p, 0, 0x8000, 0x80);
+        write(&mut p, 0, 0xC000, 0x01);
+        // Rumble writes never reach the pak's memory.
+        assert_eq!(p.paks[0][0x300], 0x5A);
+        p.set_accessory(0, Accessory::ControllerPak, 20);
+        assert!(!p.rumble[0], "pulling the Rumble Pak stops its motor");
+        assert_eq!(status(&mut p, 0), 0x03);
+        assert_eq!(&read(&mut p, 0, 0x0300)[..32], &[0x5Au8; 32]);
+        // Back to rumble: locked again until the game unlocks it.
+        p.set_accessory(0, Accessory::RumblePak, 30);
+        assert_eq!(&read(&mut p, 0, 0x8000)[..32], &[0u8; 32]);
+        p.set_accessory(0, Accessory::None, 40);
+        assert_eq!(status(&mut p, 0), 0x02);
+        assert_eq!(p.paks[0][0x31F], 0x5A);
+    }
+
+    /// The appended accessory state round-trips; a state without it
+    /// keeps the host's accessories and restarts the bookkeeping.
+    #[test]
+    fn accessory_state_round_trips() {
+        let mut p = rumble_pif();
+        p.set_accessory(2, Accessory::None, 0);
+        write(&mut p, 0, 0x8000, 0x80);
+        p.now = 500;
+        write(&mut p, 0, 0xC000, 1);
+        p.end_frame(1000);
+        let mut w = Writer::new();
+        p.save(&mut w);
+        p.save_ext(&mut w);
+        let mut q = Pif::new();
+        let mut r = Reader::new(&w.buf);
+        q.load(&mut r).unwrap();
+        q.load_ext(&mut r).unwrap();
+        assert_eq!(q.accessory, p.accessory);
+        assert!(q.rumble[0]);
+        assert_eq!(q.rumble_duty(0), 0.5);
+        assert_eq!(&read(&mut q, 0, 0x8000)[..32], &[0x80u8; 32]);
+        q.end_frame(2000);
+        assert_eq!(q.rumble_duty(0), 1.0);
+
+        // Old format: no extension.
+        let mut w = Writer::new();
+        p.save(&mut w);
+        let mut q = Pif::new();
+        let mut r = Reader::new(&w.buf);
+        q.load(&mut r).unwrap();
+        q.reset_ext(7000);
+        assert_eq!(q.accessory, [Accessory::ControllerPak; 4]);
+        assert!(!q.rumble[0], "no motor without a Rumble Pak");
+        q.end_frame(8000);
+        assert_eq!(q.rumble_duty(0), 0.0);
     }
 }

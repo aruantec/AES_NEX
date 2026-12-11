@@ -4,7 +4,7 @@
 
 use super::mem::{RDRAM_SIZE, Rdram};
 use super::rdp::pool::Pool;
-use super::rdp::{Rdp, ScanJob, Surface, View};
+use super::rdp::{HiScan, Rdp, ScanJob, ScanSpec, Surface, View};
 use aruan_snap::{Reader, Result as SnapResult, Writer};
 use std::sync::Arc;
 
@@ -550,9 +550,9 @@ impl Vi {
         };
         let done = Arc::new(std::sync::Mutex::new(None));
         let out = done.clone();
-        let job: ScanJob = Box::new(move |view, pool| {
+        let job: ScanJob = Box::new(move |view, pool, gpu| {
             sv.lent = pool.cloned();
-            sv.scan_out_hi(view);
+            sv.scan_out_hi(view, gpu);
             sv.lent = None;
             *out.lock().unwrap() = Some(sv);
         });
@@ -587,7 +587,9 @@ impl Vi {
     /// window, scale and interpolation, on a grid `scale` times finer.
     /// No anti-alias or divot filter (the shadow's edges are already
     /// sampled finely); de-dither stays (with `filters`), gamma stays.
-    pub fn scan_out_hi(&mut self, view: &View) {
+    /// A drawing side that keeps its shadows itself (`gpu`, the host
+    /// GPU) runs the same steps there.
+    pub fn scan_out_hi(&mut self, view: &View, gpu: Option<&mut dyn HiScan>) {
         self.fields += 1;
         let ns = self.scale as usize;
         let n = ns as i64;
@@ -614,9 +616,53 @@ impl Vi {
         let ys = self.regs[Y_SCALE];
         let (x_scale, x_off) = ((xs & 0xFFF) as i64, ((xs >> 16) & 0x3FF) as i64);
         let (y_scale, y_off) = ((ys & 0xFFF) as i64, ((ys >> 16) & 0x3FF) as i64);
+        let dither = self.filters && ctrl & 0x1_0000 != 0 && ctrl & 3 != 3;
+        if let Some(g) = gpu {
+            let spec = ScanSpec {
+                ow: ow as u32,
+                oh: oh as u32,
+                hc: (cols * ns) as u32,
+                hr: (rows * ns) as u32,
+                n: ns as u32,
+                dither,
+                resample: (ctrl >> 8) & 3 != 3,
+                gamma: ctrl & 0x08 != 0,
+                interlaced,
+                field: field as u32,
+                h_ref,
+                h_start,
+                h_end,
+                v_ref,
+                v_start,
+                v_end,
+                x_off: x_off as i32,
+                x_scale: x_scale as i32,
+                y_off: y_off as i32,
+                y_scale: y_scale as i32,
+            };
+            let mut out = std::mem::take(&mut self.hi_out);
+            if g.scan(view, &spec, &mut out) {
+                if interlaced {
+                    // Only this field's lines: the other field's stay.
+                    for oy in 0..oh {
+                        let hl = v_ref + (oy / ns) as i32;
+                        if (hl - v_start).rem_euclid(2) == field {
+                            self.hi_frame[oy * ow..(oy + 1) * ow]
+                                .copy_from_slice(&out[oy * ow..(oy + 1) * ow]);
+                        }
+                    }
+                    self.hi_out = out;
+                } else {
+                    self.hi_out = std::mem::replace(&mut self.hi_frame, out);
+                }
+                return;
+            }
+            self.hi_out = out;
+            g.read_back(view);
+        }
         let pool = self.workers();
         let threads = pool.as_deref();
-        let dither = self.filters && ctrl & 0x1_0000 != 0 && ctrl & 3 != 3;
+
         // Decode the shadow area the window reaches (packed 0x00RRGGBB,
         // plus coverage for the de-dither filter).
         let (hc, hr) = (cols * ns, rows * ns);

@@ -70,7 +70,7 @@ mod os {
     pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 }
 
-fn below_normal_priority() {
+pub(crate) fn below_normal_priority() {
     #[cfg(windows)]
     // SAFETY: plain Win32 calls on the current thread's pseudo handle.
     unsafe {

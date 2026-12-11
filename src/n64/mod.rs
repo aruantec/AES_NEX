@@ -31,6 +31,7 @@ pub mod vi;
 pub use ai::AUDIO_HZ;
 pub use cart::{Cart, Cic, Tv};
 pub use pif::{Accessory, Inputs, Pad, button};
+pub use rdp::Renderer;
 pub use save::SaveType;
 
 use aruan_snap::{Reader, Writer};
@@ -157,6 +158,7 @@ impl N64 {
         let cart = self.bus.cart.clone();
         let threaded = self.bus.rdp.threaded();
         let threads = self.bus.rdp.threads();
+        let renderer = self.bus.rdp.renderer();
         let (scale, filters, pipelined) = (
             self.bus.vi.scale,
             self.bus.vi.filters,
@@ -165,6 +167,9 @@ impl N64 {
         self.bus = Bus::new(cart, save);
         self.bus.rdp.set_threads(threads, &mut self.bus.rdram);
         self.bus.set_rdp_threaded(threaded);
+        if renderer != Renderer::Software {
+            let _ = self.bus.rdp.set_renderer(renderer);
+        }
         self.set_upscale(scale);
         self.bus.vi.filters = filters;
         self.bus.vi.pipelined = pipelined;
@@ -196,15 +201,44 @@ impl N64 {
         self.bus.pif.pads = i.pads;
     }
 
+    /// Plug an accessory into controller port `port` (0-3), live: the
+    /// game sees the new pak as just inserted on its next status poll and
+    /// identifies it again. The Controller Pak's contents are kept while
+    /// another accessory is in (they stay in `nvram`).
     pub fn set_accessory(&mut self, port: usize, a: Accessory) {
-        if port < 4 {
-            self.bus.pif.accessory[port] = a;
+        let now = self.bus.now;
+        self.bus.pif.set_accessory(port, a, now);
+        // Before the first frame it was in at power-on, not inserted.
+        if self.frames == 0 {
+            self.bus.pif.settle(port);
         }
+    }
+
+    pub fn accessory(&self, port: usize) -> Accessory {
+        self.bus.pif.accessory.get(port).copied().unwrap_or(Accessory::None)
     }
 
     /// Rumble motor state per controller.
     pub fn rumble(&self) -> [bool; 4] {
         self.bus.pif.rumble
+    }
+
+    /// Share of the last frame the port's Rumble Pak motor ran (0..1):
+    /// games drive it with on/off patterns, this is their strength.
+    pub fn rumble_duty(&self, port: usize) -> f32 {
+        self.bus.pif.rumble_duty(port)
+    }
+
+    /// Debug counters of the port's Rumble Pak: how often the game
+    /// unlocked it (its identify sequence) and started the motor.
+    pub fn rumble_counters(&self, port: usize) -> (u32, u32) {
+        let p = &self.bus.pif;
+        (p.unlocks.get(port).copied().unwrap_or(0), p.motor_starts.get(port).copied().unwrap_or(0))
+    }
+
+    /// The port's Controller Pak holds notes (game saves).
+    pub fn pak_in_use(&self, port: usize) -> bool {
+        self.bus.pif.paks.get(port).is_some_and(|p| save::mempak_in_use(p))
     }
 
     /// Rasterize on a worker thread (default) or in line. The results
@@ -228,6 +262,7 @@ impl N64 {
             self.run_slice(SLICE);
         }
         self.last_frame_cycles = self.bus.now - start;
+        self.bus.pif.end_frame(self.bus.now);
         self.frames += 1;
     }
 
@@ -330,6 +365,30 @@ impl N64 {
 
     pub fn upscale(&self) -> u32 {
         self.bus.vi.scale
+    }
+
+    /// Draw the upscaled pictures on the host GPU (`Renderer::Gpu`) or in
+    /// software (the default; the reference). RDRAM is drawn by the
+    /// software rasterizer either way, so emulation and savestates are
+    /// identical. Err, and software stays, without a usable GPU
+    /// (`N64_GPU=off` simulates that); a device error later goes back to
+    /// software by itself. At 1x nothing is upscaled: both are the native
+    /// picture.
+    pub fn set_renderer(&mut self, r: Renderer) -> Result<(), String> {
+        self.bus.rdp.set_renderer(r)?;
+        self.bus.vi.threads = threads::split(self.bus.rdp.threads(), self.upscale()).vi;
+        Ok(())
+    }
+
+    /// The renderer of the upscaled pictures (`set_renderer`; it falls back
+    /// to software after a device error).
+    pub fn renderer(&self) -> Renderer {
+        self.bus.rdp.renderer()
+    }
+
+    /// The GPU adapter while the GPU renderer is on.
+    pub fn gpu_adapter(&self) -> Option<String> {
+        self.bus.rdp.gpu_adapter()
     }
 
     /// Host threads the core may keep busy, the emulation thread
@@ -470,6 +529,7 @@ impl N64 {
         w.u8(self.ip);
         w.u64(self.nmi_at.unwrap_or(u64::MAX));
         w.bool(self.bus.boot_rsp_hle);
+        self.bus.pif.save_ext(&mut w);
         w.buf
     }
 
@@ -505,6 +565,12 @@ impl N64 {
         // Mask, Conker) froze after a load. States from before the flag
         // was saved come from running games.
         self.bus.boot_rsp_hle = r.remaining() > 0 && r.bool()?;
+        // Accessories and the motor bookkeeping came later still.
+        if r.remaining() > 0 {
+            self.bus.pif.load_ext(r)?;
+        } else {
+            self.bus.pif.reset_ext(self.bus.now);
+        }
         Ok(())
     }
 
@@ -708,6 +774,36 @@ mod tests {
         m.set_save_type(SaveType::Eeprom4k);
         m.set_nvram(&blob);
         assert_eq!(m.nvram().unwrap(), blob);
+    }
+
+    /// Savestates carry the accessories and the motor; states without
+    /// that part (the earlier format) still load and keep the host's
+    /// choice.
+    #[test]
+    fn savestate_carries_accessories() {
+        let mut n = machine();
+        n.set_accessory(0, Accessory::RumblePak);
+        n.set_accessory(1, Accessory::None);
+        n.bus.pif.rumble[0] = true;
+        let st = n.save_state();
+        let mut m = machine();
+        m.load_state(&st).unwrap();
+        assert_eq!(m.accessory(0), Accessory::RumblePak);
+        assert_eq!(m.accessory(1), Accessory::None);
+        assert!(m.rumble()[0]);
+        m.run_frame();
+        assert_eq!(m.rumble_duty(0), 1.0);
+        assert_eq!(m.save_state().len(), st.len());
+
+        // The earlier format: everything up to the boot flag.
+        let old = &st[..st.len() - (4 * 23 + 8)];
+        let mut m = machine();
+        m.set_accessory(0, Accessory::ControllerPak);
+        m.load_state(old).unwrap();
+        assert_eq!(m.accessory(0), Accessory::ControllerPak);
+        assert!(!m.rumble()[0]);
+        m.run_frame();
+        assert_eq!(m.rumble_duty(0), 0.0);
     }
 
     /// A 16 Kbit .eeprom file on an unknown game picks the 16K chip; a

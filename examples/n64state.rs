@@ -28,6 +28,11 @@ fn main() {
     if let Some(k) = std::env::var("UPSCALE").ok().and_then(|s| s.parse().ok()) {
         n.set_upscale(k);
     }
+    if std::env::var("RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("gpu")) {
+        n.set_renderer(aruannex::n64::Renderer::Gpu)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
     if std::env::var("VI_FILTERS").is_ok_and(|v| v == "0") {
         n.set_vi_filters(false);
     }

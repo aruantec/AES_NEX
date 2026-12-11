@@ -683,7 +683,7 @@ impl Bus {
         if to_rdram {
             self.rdp.guard_write(a as u32, 64);
             self.rdram.dma_wrote(a as u32, 64);
-            self.pif.run_joybus(&mut self.save);
+            self.pif.run_joybus(&mut self.save, self.now);
             self.rdram.mem[a..a + 64].copy_from_slice(&self.pif.ram);
         } else {
             self.rdp.guard_read(a as u32, 64);
