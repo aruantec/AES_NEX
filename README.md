@@ -1,15 +1,16 @@
 # AruanNEX
 
 AES Oxide - Nintendo console emulator cores in Rust: NES / Famicom,
-SNES / Super Famicom, Nintendo 64 and Game Boy Advance
+SNES / Super Famicom, Nintendo 64, Game Boy Advance and Nintendo 3DS
 
-A standalone library crate. The host loads a cartridge image, drives
-`Nes::run_frame`, pulls the 256x240 framebuffer and 48 kHz stereo
-audio, and feeds controller input back in.
+A standalone library crate. The host loads a game image, drives
+`run_frame`, pulls the picture and stereo audio, and feeds controller
+input back in.
 
 Implemented clean-room from public hardware documentation and observed
-behavior. No per-game tables: the cartridge board comes from the iNES /
-NES 2.0 header.
+behavior. No per-game tables: the NES cartridge board comes from the
+iNES / NES 2.0 header, the other systems' settings from the game image
+itself.
 
 ## Features
 
@@ -85,11 +86,22 @@ NES 2.0 header.
   640x480 (640x576 PAL), with the VI's anti-alias, divot, de-dither and
   gamma filters and interlaced output.
 - **Audio**: AI double buffering, resampled to 48 kHz stereo.
-- **Controllers and saves**: four controllers with Controller Pak or
-  Rumble Pak; EEPROM 4/16 Kbit, SRAM, FlashRAM. `import_save` loads raw
-  save files (`.eeprom`, `.ram`/`.sra`, `.fla`, `.pak`/`.mpk`).
-- Savestates carry the frame on screen; soft reset goes through the
-  pre-NMI warning like the console's button.
+- **Controllers and saves**: four controllers, each with a Controller
+  Pak, a Rumble Pak or nothing (`set_accessory`, switchable while the
+  game runs: the game sees the pak being swapped). The Rumble Pak's
+  motor comes back as the share of the last frame it ran
+  (`rumble_duty`), so short pulses still reach the host. EEPROM 4/16
+  Kbit, SRAM, FlashRAM. `import_save` loads raw save files (`.eeprom`,
+  `.ram`/`.sra`, `.fla`, `.pak`/`.mpk`).
+- **Upscaling**: `set_upscale(1..=4)` draws a sharper copy of every
+  frame for the screen while the game's own frame buffers stay
+  bit-exact at native resolution, so effects that read them back keep
+  working. The copy is drawn by the software renderer or, with the
+  `host-gpu` feature, on the GPU (`set_renderer(Renderer::Gpu)`,
+  wgpu): its cost then barely grows with the scale. Without a usable
+  GPU it stays on the software renderer.
+- Savestates carry the frame on screen and the plugged-in accessories;
+  soft reset goes through the pre-NMI warning like the console's button.
 
 ## Game Boy Advance
 
@@ -110,6 +122,47 @@ NES 2.0 header.
 - **Cartridges**: .gba plain or zipped; backup memory detected from the
   game — SRAM, Flash 64 / 128 KiB, EEPROM 512 B / 8 KiB — and the
   cartridge real-time clock.
+
+## Nintendo 3DS
+
+- **CPU** (`aruannex-arm11` crate): ARM11 MPCore with ARM, Thumb and
+  VFPv2, an interpreter plus a recompiler to x86-64 that runs the same
+  instructions bit for bit (floating point included: rounding modes,
+  flush-to-zero, default NaN and the exception flags).
+- **System**: the kernel and system services run in place of the
+  console's firmware (high-level emulation): threads and scheduling,
+  memory, IPC, timers, the file system with save data and extdata, the
+  GPU service, HID (buttons, circle pad, touch screen, motion), the DSP
+  (audio decoding and mixing), Y2R (video colour conversion), applets
+  (software keyboard and friends), the configuration and the system
+  font, written from public documentation. No system files or console
+  keys are needed.
+- **Games**: decrypted images only: card images (`.3ds` / `.cci`),
+  bare NCCH (`.cxi` / `.cfa`), CIA archives and `.3dsx` homebrew.
+- **Video**: the PICA200 with vertex and geometry shaders, clipping,
+  texture formats incl. ETC1, the six-stage texture combiner, fragment
+  lighting with its lookup tables, procedural textures, fog, stencil,
+  depth and blending. Both screens come back as pictures (400x240 and
+  320x240) at an internal resolution of 1x to 4x (`set_scale`).
+- **Two renderers**: a multi-threaded software renderer (the reference)
+  and, with the `host-gpu` feature, a wgpu renderer used through
+  `set_renderer(Renderer::Gpu)`. On the GPU, vertex fetch, the game's
+  vertex programs, clipping and triangle setup run in compute shaders
+  and every pixel is drawn there too, so higher resolutions cost almost
+  nothing extra. Pipelines the game needs are compiled in the
+  background and remembered per game (`set_gpu_cache_dir`), so a frame
+  never waits for a shader compile. No usable GPU or a device error:
+  the software renderer takes over by itself.
+- **Audio**: the DSP's mix at 32728 Hz stereo (`take_audio`).
+- **Input**: buttons, circle pad, touch screen (`set_touch`) and the
+  software keyboard's text (`set_keyboard_text`).
+- Savestates carry both screens; debug reports for the kernel, threads
+  and services.
+
+Known gaps: logic operations that read the destination and blending into
+targets below 8 bits per channel are approximated on the GPU renderer;
+gas rendering and shadow maps are not emulated yet; encrypted game images
+are not supported.
 
 ## Usage
 
@@ -140,6 +193,23 @@ let mut gba = Gba::load("game.gba".as_ref())?;
 gba.set_inputs(GbaInputs { keys: gbab::A | gbab::START });
 gba.run_frame();
 let (pixels, width, height) = gba.framebuffer(); // 240x160
+
+use aruannex::n3ds::console::N3ds;
+use aruannex::n3ds::gpu::Renderer;
+use aruannex::n3ds::kernel::{button as ctrb, BootOptions, Inputs as CtrInputs};
+let opts = BootOptions { save_root: "saves/3ds".into(), ..Default::default() };
+let mut ctr = N3ds::load("game.cci".as_ref(), opts)?;
+let _ = ctr.set_renderer(Renderer::Gpu);   // keeps the software renderer without a GPU
+ctr.set_scale(2);                          // internal resolution 1..=4
+ctr.set_inputs(CtrInputs { buttons: ctrb::A, circle: (0, 0x9C), ..Default::default() });
+ctr.set_touch(Some((160, 120)));           // bottom-screen pixel, None = released
+ctr.run_frame();
+let screens = ctr.screens();               // top 400x240, bottom 320x240 (x scale)
+let audio = ctr.take_audio();              // interleaved stereo i16, N3ds::audio_rate()
+
+use aruannex::n64::Accessory;
+n64.set_accessory(0, Accessory::RumblePak);
+let motor = n64.rumble_duty(0);            // 0.0..1.0 of the last frame
 ```
 
 `raw_frame()` gives palette indices with the emphasis bits, for hosts
@@ -147,6 +217,9 @@ that apply their own NTSC filter. `nvram()` / `set_nvram()` carry
 battery saves. `refresh_rate()` gives the region's frame rate.
 
 ## Building
+
+The `host-gpu` feature (on by default) adds the wgpu renderers for the
+3DS and N64; `--no-default-features` builds the software renderers only.
 
 ```sh
 cargo build --release
