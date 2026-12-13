@@ -352,6 +352,11 @@ impl N64 {
         self.bus.vi.picture()
     }
 
+    #[cfg(feature = "host-gpu")]
+    pub fn display_buffer(&self) -> Option<(std::sync::Arc<wgpu::Buffer>, usize, usize)> {
+        self.bus.vi.gpu_frame()
+    }
+
     /// Internal resolution: draw every frame buffer a second time at `n`
     /// times the native resolution (1 = off, the exact native picture;
     /// 2..=8) and show that. Emulation is unchanged: games still see

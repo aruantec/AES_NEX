@@ -77,8 +77,10 @@ pub struct Vi {
     /// The VI's anti-alias, divot and de-dither filters (off: a sharper
     /// picture than the console's).
     pub filters: bool,
-    /// The upscaled picture, valid when `hi_valid`.
+    /// CPU scan-out and scratch space. Use `picture` for the displayed image.
     pub hi_frame: Vec<u32>,
+    #[cfg(feature = "host-gpu")]
+    direct: Option<crate::present::Frame>,
     pub hi_valid: bool,
     /// Upscaled fields scanned from a shadow / from the native frame
     /// buffer enlarged (the picture is then only native resolution).
@@ -158,6 +160,8 @@ impl Vi {
             scale,
             filters,
             hi_frame: Vec::new(),
+            #[cfg(feature = "host-gpu")]
+            direct: None,
             hi_valid: false,
             hi_fields: [0; 2],
             hi_raw: Vec::new(),
@@ -189,16 +193,34 @@ impl Vi {
         self.scale = n.clamp(1, 8);
         self.hi_frame = Vec::new();
         self.hi_valid = false;
+        #[cfg(feature = "host-gpu")]
+        { self.direct = None; }
         if self.scale > 1 {
             self.upscale_native();
         }
+    }
+
+    /// Packed GPU pixels and dimensions, when the VI produced a GPU picture.
+    #[cfg(feature = "host-gpu")]
+    pub fn gpu_frame(&self) -> Option<(Arc<wgpu::Buffer>, usize, usize)> {
+        let n = self.scale as usize;
+        if !self.hi_valid || n <= 1 { return None; }
+        Some((self.direct.as_ref()?.buffer.clone(), OUT_W * n, self.height * n))
+    }
+
+    fn high_pixels(&self) -> &[u32] {
+        #[cfg(feature = "host-gpu")]
+        if let Some(frame) = &self.direct {
+            return frame.pixels();
+        }
+        &self.hi_frame
     }
 
     /// The finished picture: (pixels, width, height).
     pub fn picture(&self) -> (&[u32], usize, usize) {
         if self.scale > 1 && self.hi_valid {
             let n = self.scale as usize;
-            (&self.hi_frame, OUT_W * n, self.height * n)
+            (self.high_pixels(), OUT_W * n, self.height * n)
         } else {
             (&self.frame, OUT_W, self.height)
         }
@@ -207,6 +229,8 @@ impl Vi {
     /// The upscaled picture = the native one, each pixel an n x n block
     /// (when no shadow holds the frame buffer).
     pub fn upscale_native(&mut self) {
+        #[cfg(feature = "host-gpu")]
+        { self.direct = None; }
         let n = self.scale as usize;
         let (w, h) = (OUT_W * n, self.height * n);
         self.hi_frame.resize(w * h, 0);
@@ -231,13 +255,14 @@ impl Vi {
         }
         let n = self.scale as usize;
         let w = OUT_W * n;
+        let pixels = self.high_pixels();
         let mut out = vec![0u32; OUT_W * self.height];
         for (y, row) in out.chunks_exact_mut(OUT_W).enumerate() {
             for (x, o) in row.iter_mut().enumerate() {
                 let mut sum = [0u32; 3];
                 for dy in 0..n {
                     for dx in 0..n {
-                        let p = self.hi_frame[(y * n + dy) * w + x * n + dx];
+                        let p = pixels[(y * n + dy) * w + x * n + dx];
                         sum[0] += p >> 16 & 0xFF;
                         sum[1] += p >> 8 & 0xFF;
                         sum[2] += p & 0xFF;
@@ -538,7 +563,8 @@ impl Vi {
             // from the picture on screen.
             hi_frame: if self.interlaced() {
                 let mut f = std::mem::take(&mut self.hi_spare);
-                f.clone_from(&self.hi_frame);
+                f.clear();
+                f.extend_from_slice(self.high_pixels());
                 f
             } else {
                 std::mem::take(&mut self.hi_spare)
@@ -578,6 +604,8 @@ impl Vi {
             return;
         };
         self.hi_spare = std::mem::replace(&mut self.hi_frame, sv.hi_frame);
+        #[cfg(feature = "host-gpu")]
+        { self.direct = sv.direct; }
         self.hi_raw = sv.hi_raw;
         self.hi_out = sv.hi_out;
         self.hi_valid = true;
@@ -606,9 +634,13 @@ impl Vi {
         let interlaced = self.interlaced();
         let field = self.field as i32;
         let (ow, oh) = (OUT_W * ns, self.height * ns);
-        self.hi_frame.resize(ow * oh, 0);
+        #[cfg(feature = "host-gpu")]
+        if let Some(previous) = self.direct.take() && interlaced {
+            self.hi_frame.clone_from(previous.pixels());
+        }
         self.hi_valid = true;
         let Some((cols, rows, _)) = self.source_area() else {
+            self.hi_frame.resize(ow * oh, 0);
             self.hi_frame.fill(0);
             return;
         };
@@ -642,7 +674,14 @@ impl Vi {
             };
             let mut out = std::mem::take(&mut self.hi_out);
             if g.scan(view, &spec, &mut out) {
+                #[cfg(feature = "host-gpu")]
+                if let Some(frame) = g.take_direct() {
+                    self.direct = Some(frame);
+                    self.hi_out = out;
+                    return;
+                }
                 if interlaced {
+                    self.hi_frame.resize(ow * oh, 0);
                     // Only this field's lines: the other field's stay.
                     for oy in 0..oh {
                         let hl = v_ref + (oy / ns) as i32;
@@ -660,6 +699,7 @@ impl Vi {
             self.hi_out = out;
             g.read_back(view);
         }
+        self.hi_frame.resize(ow * oh, 0);
         let pool = self.workers();
         let threads = pool.as_deref();
 

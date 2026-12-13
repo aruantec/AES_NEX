@@ -501,44 +501,56 @@ pub struct Core {
 
 impl Core {
     fn new() -> Result<Core, String> {
-        let inst =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let shared = crate::present::host();
+        let adapter = if let Some((a, ..)) = shared {
+            a.clone()
+        } else {
+            let inst =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+            adapter
+        };
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu
             && std::env::var_os("N64_GPU_ALLOW_CPU").is_none()
         {
             return Err(format!("only a software adapter ({})", info.name));
         }
-        let limits = adapter.limits();
+        let limits = shared.map_or_else(|| adapter.limits(), |(_, d, _)| d.limits());
         let mut want = wgpu::Limits::default();
         want.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(1 << 30);
         want.max_buffer_size = limits.max_buffer_size.min(1 << 30);
-        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|_| shared.is_none());
         let features = if cache_dir.is_some() {
             crate::hostgpu::DiskCache::feature(&adapter)
         } else {
             wgpu::Features::empty()
         };
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("n64"),
-            required_features: features,
-            required_limits: want.clone(),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("GPU device: {e}"))?;
+        let (device, queue) = if let Some((_, d, q)) = shared {
+            (d.clone(), q.clone())
+        } else {
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("n64"),
+                required_features: features,
+                required_limits: want.clone(),
+                ..Default::default()
+            }))
+            .map_err(|e| format!("GPU device: {e}"))?
+        };
         let error: Arc<Mutex<Option<String>>> = Arc::default();
         let e2 = error.clone();
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-            let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
-            if g.is_none() {
-                *g = Some(e.to_string());
-            }
-        }));
+        if shared.is_none() {
+            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+                if g.is_none() {
+                    *g = Some(e.to_string());
+                }
+            }));
+        }
         let disk = cache_dir.and_then(|d| {
             std::fs::create_dir_all(&d).ok()?;
             crate::hostgpu::DiskCache::open(&device, &info, &d, "n64-rdp").map(Arc::new)
@@ -782,6 +794,8 @@ pub struct GpuEngine {
     scratch: Option<(u32, u32)>,
     /// The scan-out's buffers: (offset, words).
     vi_buf: Option<(u32, u32)>,
+    display: crate::present::Pool,
+    direct: Option<crate::present::Frame>,
     heap: Heap,
     fbs: [Option<GFb>; 4],
     rec: Rec,
@@ -841,6 +855,8 @@ impl GpuEngine {
             slots: [None; SLOTS],
             scratch: None,
             vi_buf: None,
+            display: Default::default(),
+            direct: None,
             heap,
             fbs: [None; 4],
             rec: Rec::default(),
@@ -1786,6 +1802,10 @@ impl GpuEngine {
 }
 
 impl HiScan for GpuEngine {
+    fn take_direct(&mut self) -> Option<crate::present::Frame> {
+        self.direct.take()
+    }
+
     fn scan(&mut self, view: &View, spec: &ScanSpec, out: &mut Vec<u32>) -> bool {
         let t0 = std::time::Instant::now();
         let Some(s) = self.slots.get(view.slot).copied().flatten() else {
@@ -1845,6 +1865,18 @@ impl HiScan for GpuEngine {
             spec.ow.div_ceil(8),
             spec.oh.div_ceil(8),
         ));
+        if !spec.interlaced && crate::present::host().is_some() {
+            self.submit();
+            if self.dead {
+                return false;
+            }
+            let mut enc = self.core.device.create_command_encoder(&Default::default());
+            self.direct = self.display.copy(&mut enc, &self.heap.buf, pic_at as u64 * 4, pic * 4);
+            if self.direct.is_some() {
+                self.core.queue.submit([enc.finish()]);
+                return true;
+            }
+        }
         out.resize(pic as usize, 0);
         let t1 = std::time::Instant::now();
         self.fetch(pic_at, out);

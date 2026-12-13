@@ -8,3 +8,6 @@ pub mod n3ds;
 pub mod n64;
 pub mod nes;
 pub mod snes;
+
+#[cfg(feature = "host-gpu")]
+pub mod present;

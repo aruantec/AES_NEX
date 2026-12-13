@@ -449,6 +449,8 @@ pub struct ScanSpec {
 /// scans them out itself, or makes the `Surface` current for a CPU
 /// reader.
 pub trait HiScan {
+    #[cfg(feature = "host-gpu")]
+    fn take_direct(&mut self) -> Option<crate::present::Frame> { None }
     /// The picture of `spec` from the shadow `view` names, `ow` x `oh`
     /// words into `out` (rows of the other field of an interlaced
     /// picture undefined). False: it can't (the CPU scan-out runs on the
