@@ -10,25 +10,61 @@
 
 use aruan_snap::{Reader, Result, Writer};
 
-/// Probability states: LPS probability (of a 0-255 range), next state
-/// after an LPS, next state after an MPS (taken only on renormalisation).
+/// The format specifies a discrete 8-bit LPS threshold for each state.
+/// Keep these exact. Rounding a probability differently changes the stream.
 const PROB: [u8; 53] = [
     90, 37, 17, 8, 3, 1, 90, 63, 44, 32, 23, 17, 12, 9, 7, 5, 4, 3, 2, //
     90, 72, 58, 46, 38, 31, 25, 21, 17, 14, 11, 9, 8, 7, 5, 4, 4, 3, 2, //
     2, 88, 77, 67, 59, 52, 46, 41, 37, 86, 79, 71, 65, 60, 55,
 ];
-const NEXT_LPS: [u8; 53] = [
-    1, 6, 8, 10, 12, 15, 7, 19, 21, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, //
-    20, 39, 40, 42, 44, 45, 46, 25, 26, 26, 27, 28, 29, 30, 31, 33, 33, 34, 35, //
-    36, 39, 47, 48, 49, 50, 51, 44, 45, 47, 47, 48, 49, 50, 51,
-];
-const NEXT_MPS: [u8; 53] = [
-    1, 2, 3, 4, 5, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 5, //
-    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, //
-    5, 40, 41, 42, 43, 44, 45, 46, 24, 48, 49, 50, 51, 52, 43,
-];
-/// Mode 2's third-bit context remap (entries 0-2 unused).
-const MODE2_CTX: [u8; 15] = [0, 0, 0, 15, 17, 19, 21, 23, 25, 25, 25, 25, 25, 27, 29];
+
+/// A surprise on a fast ladder moves to a slower one. Once settled,
+/// retreat by one or two rungs instead. Compute the transitions once.
+const NEXT_LPS: [u8; 53] = {
+    let mut next = [0; 53];
+    let mut s = 0u8;
+    while s < 53 {
+        next[s as usize] = match s {
+            0 | 6 | 19 => s + 1,
+            1..=4 => 4 + 2 * s,
+            5 => 15,
+            7..=9 => 19 + (3 * (s - 7) + 1) / 2,
+            10..=18 => 23 + (3 * (s - 10) + 1) / 2,
+            20 => 39,
+            21..=22 => 40 + 2 * (s - 21),
+            23..=25 => s + 21,
+            28..=33 | 35..=38 => s - 2,
+            39 | 47 => s,
+            40..=44 => s + 7,
+            _ => s - 1,
+        };
+        s += 1;
+    }
+    next
+};
+
+/// Renormalising an MPS advances within the current probability ladder.
+/// Its last rung transfers to a slower ladder, or stays at minimum risk.
+const fn after_mps(state: usize) -> u8 {
+    match state {
+        5 | 18 | 38 => 5,
+        46 => 24,
+        52 => 43,
+        _ => state as u8 + 1,
+    }
+}
+
+/// Fourth-bit contexts come in pairs. A leading 01 merges all five
+/// neighbour classes into a single pair, while 00 keeps them separate.
+fn fourth_context(third: usize, bit: usize) -> usize {
+    let pair = match third {
+        3..=7 => third - 3,
+        8..=12 => 5,
+        13 | 14 => third - 7,
+        _ => unreachable!(),
+    };
+    15 + pair * 2 + bit
+}
 
 /// Neighbour agreement class: 0 = all equal, 1 = a=b, 2 = b=c, 3 = a=c,
 /// 4 = all differ.
@@ -120,7 +156,7 @@ impl Decomp {
         } else {
             self.range = mps_top;
             if self.range <= 126 {
-                self.state[con] = NEXT_MPS[s];
+                self.state[con] = after_mps(s);
             }
         }
         while self.range <= 126 {
@@ -204,7 +240,7 @@ impl Decomp {
                             agreement(a, b, self.prev_b) + 3 + d as usize * 5
                         };
                         self.bit(con, &mut d, data);
-                        self.bit(MODE2_CTX[con] as usize + (d & 1) as usize, &mut d, data);
+                        self.bit(fourth_context(con, (d & 1) as usize), &mut d, data);
                         self.emit_pixel(a, b, 4, d);
                     }
                     self.held[i as usize] = self.plane(29, 4);

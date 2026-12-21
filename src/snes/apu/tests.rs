@@ -266,6 +266,20 @@ fn adsr_fast_attack_and_kon_delay() {
 }
 
 #[test]
+fn interpolation_kernel_preserves_all_phases() {
+    let weights = super::dsp::GAUSS;
+    // Fingerprint of the original quantised response, in increasing tap order.
+    let fingerprint = weights
+        .iter()
+        .fold(0u64, |h, &w| h.wrapping_mul(31).wrapping_add(w as u64));
+    assert_eq!(fingerprint, 0xda33_bc10_db64_cdf0);
+    for i in 0..256 {
+        let gain = weights[i] + weights[255 - i] + weights[256 + i] + weights[511 - i];
+        assert!((2047..=2049).contains(&gain));
+    }
+}
+
+#[test]
 fn adsr_attack_rate_period() {
     let (mut d, mut ram) = voice_rig();
     d.write(0x05, 0x8A); // AR = 10 -> rate 21 -> every 20 samples, +32

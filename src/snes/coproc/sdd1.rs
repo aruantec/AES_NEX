@@ -17,7 +17,7 @@
 //! currently more probable value (MPS). A state names one of eight
 //! run-length coders (Golomb codes of order 0-7) that turn the input
 //! bits into runs of MPS ending, or not, in one LPS. When a coder's run
-//! ends, the context's state evolves along the documented table.
+//! ends, the context adapts its run length to the outcome.
 
 use super::{CartMem, Coprocessor};
 use crate::snes::cart::{Cart, mirror};
@@ -30,43 +30,35 @@ pub fn create(cart: &Cart) -> std::result::Result<Box<dyn Coprocessor>, String> 
     Ok(Box::new(Sdd1::new()))
 }
 
-/// Probability states: (coder order, next state after an MPS-ended run,
-/// next state after an LPS-ended run).
-const EVOLUTION: [(u8, u8, u8); 33] = [
-    (0, 25, 25),
-    (0, 2, 1),
-    (0, 3, 1),
-    (0, 4, 2),
-    (0, 5, 3),
-    (1, 6, 4),
-    (1, 7, 5),
-    (1, 8, 6),
-    (1, 9, 7),
-    (2, 10, 8),
-    (2, 11, 9),
-    (2, 12, 10),
-    (2, 13, 11),
-    (3, 14, 12),
-    (3, 15, 13),
-    (3, 16, 14),
-    (3, 17, 15),
-    (4, 18, 16),
-    (4, 19, 17),
-    (5, 20, 18),
-    (5, 21, 19),
-    (6, 22, 20),
-    (6, 23, 21),
-    (7, 24, 22),
-    (7, 24, 23),
-    (0, 26, 1),
-    (1, 27, 2),
-    (2, 28, 4),
-    (3, 29, 8),
-    (4, 30, 12),
-    (5, 31, 16),
-    (6, 32, 18),
-    (7, 24, 22),
-];
+/// Build (order, next MPS, next LPS) once so decoding takes one lookup.
+/// A fresh context starts in the rapid learning sequence, trying one
+/// higher order per successful run until it reaches the steady states.
+const EVOLUTION: [(u8, u8, u8); 33] = {
+    let mut states = [(0, 25, 25); 33];
+    let mut s = 1u8;
+    while s <= 24 {
+        // Four states per low order, two per high order.
+        let order = if s <= 16 { (s - 1) / 4 } else { 4 + (s - 17) / 2 };
+        let success = if s == 24 { 24 } else { s + 1 };
+        let miss = if s <= 2 { 1 } else { s - 1 };
+        states[s as usize] = (order, success, miss);
+        s += 1;
+    }
+    let mut order = 0u8;
+    while order < 8 {
+        // A miss leaves rapid learning and picks a steady-state confidence.
+        let miss = match order {
+            0..=2 => 1 << order,
+            3..=5 => 4 * (order - 1),
+            6 => 18,
+            _ => 22,
+        };
+        let success = if order == 7 { 24 } else { 26 + order };
+        states[25 + order as usize] = (order, success, miss);
+        order += 1;
+    }
+    states
+};
 
 /// One run from a coder: `mps` more-probable bits, then an LPS if `lps`.
 #[derive(Clone, Copy, Default)]

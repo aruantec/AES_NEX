@@ -903,35 +903,91 @@ impl Mapper for Vrc1 {
 // ---------------------------------------------------------------------
 // VRC7 FM sound
 
-/// The 15 instruments in the chip's patch ROM (registers $00-$07).
-const FM_PATCHES: [[u8; 8]; 15] = [
-    [0x03, 0x21, 0x05, 0x06, 0xE8, 0x81, 0x42, 0x27],
-    [0x13, 0x41, 0x14, 0x0D, 0xD8, 0xF6, 0x23, 0x12],
-    [0x11, 0x11, 0x08, 0x08, 0xFA, 0xB2, 0x20, 0x12],
-    [0x31, 0x61, 0x0C, 0x07, 0xA8, 0x64, 0x61, 0x27],
-    [0x32, 0x21, 0x1E, 0x06, 0xE1, 0x76, 0x01, 0x28],
-    [0x02, 0x01, 0x06, 0x00, 0xA3, 0xE2, 0xF4, 0xF4],
-    [0x21, 0x61, 0x1D, 0x07, 0x82, 0x81, 0x11, 0x07],
-    [0x23, 0x21, 0x22, 0x17, 0xA2, 0x72, 0x01, 0x17],
-    [0x35, 0x11, 0x25, 0x00, 0x40, 0x73, 0x72, 0x01],
-    [0xB5, 0x01, 0x0F, 0x0F, 0xA8, 0xA5, 0x51, 0x02],
-    [0x17, 0xC1, 0x24, 0x07, 0xF8, 0xF8, 0x22, 0x12],
-    [0x71, 0x23, 0x11, 0x06, 0x65, 0x74, 0x18, 0x16],
-    [0x01, 0x02, 0xD3, 0x05, 0xC9, 0x95, 0x03, 0x02],
-    [0x61, 0x63, 0x0C, 0x00, 0x94, 0xC0, 0x33, 0xF6],
-    [0x21, 0x72, 0x0D, 0x00, 0xC1, 0xD5, 0x56, 0x06],
-];
+/// Original VRC7 approximations. The envelope family shapes the note,
+/// the frequency ratio sets its harmonics and the modulator level sets
+/// brightness. Compile to the same register format as user instrument 0.
+enum Articulation {
+    Bow,
+    Pluck,
+    Wind,
+    Strike,
+    Bass,
+}
 
-/// Frequency multipliers ("MMMM").
-const FM_MULT: [f64; 16] = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.0, 12.0, 12.0, 15.0, 15.0];
+const fn voice(style: Articulation, ratio: (u8, u8), attenuation: u8, feedback: u8) -> [u8; 8] {
+    use Articulation::*;
+    const HOLD: u8 = 1 << 5;
+    const VIBRATO: u8 = 1 << 6;
+    const HALF_WAVE: u8 = 1 << 3;
+    // Each envelope has attack, decay, sustain attenuation and release.
+    let (mod_mode, carrier_mode, wave, m, c) = match style {
+        Bow => (HOLD, HOLD | VIBRATO, 0, [11, 6, 3, 6], [8, 4, 1, 7]),
+        Pluck => (0, 0, HALF_WAVE, [15, 9, 6, 6], [14, 7, 3, 5]),
+        Wind => (HOLD, HOLD, 0, [9, 6, 2, 6], [7, 5, 1, 7]),
+        Strike => (0, 0, 0, [14, 8, 4, 6], [12, 6, 3, 4]),
+        Bass => (0, HOLD, HALF_WAVE, [14, 8, 5, 6], [13, 6, 2, 8]),
+    };
+    [
+        mod_mode | ratio.0, carrier_mode | ratio.1, attenuation, wave | feedback,
+        m[0] << 4 | m[1], c[0] << 4 | c[1], m[2] << 4 | m[3], c[2] << 4 | c[3],
+    ]
+}
 
-/// Feedback modulation index in cycles: 0, pi/16 ... 4pi radians.
-const FM_FEEDBACK: [f64; 8] = [0.0, 1.0 / 32.0, 1.0 / 16.0, 1.0 / 8.0, 0.25, 0.5, 1.0, 2.0];
+const FM_VOICES: [[u8; 8]; 15] = {
+    use Articulation::*;
+    [
+        voice(Bow, (3, 1), 8, 3),
+        voice(Pluck, (3, 1), 19, 3),
+        voice(Pluck, (1, 1), 9, 2),
+        voice(Wind, (1, 1), 14, 4),
+        voice(Wind, (2, 1), 28, 2),
+        voice(Pluck, (2, 1), 7, 4),
+        voice(Bow, (1, 1), 27, 4),
+        voice(Wind, (3, 1), 33, 2),
+        voice(Strike, (5, 1), 36, 1),
+        voice(Pluck, (5, 1), 16, 3),
+        voice(Strike, (7, 1), 34, 0),
+        voice(Bow, (1, 3), 16, 3),
+        voice(Pluck, (1, 2), 20, 2),
+        voice(Bass, (1, 3), 14, 4),
+        voice(Bass, (1, 2), 12, 3),
+    ]
+};
 
-/// Key-scale attenuation (dB) at the top octave for the four high bits
-/// of the frequency number; each octave below takes 6 dB off.
-const FM_KSL: [f64; 16] =
-    [0.0, 18.0, 24.0, 27.75, 30.0, 32.25, 33.75, 35.25, 36.0, 37.5, 38.25, 39.0, 39.75, 40.5, 41.25, 42.0];
+/// The highest multiplier codes come in pairs.
+fn fm_multiplier(code: u8) -> f64 {
+    match code {
+        0 => 0.5,
+        10 | 11 => 10.0,
+        12 | 13 => 12.0,
+        14 | 15 => 15.0,
+        _ => code as f64,
+    }
+}
+
+/// Each nonzero feedback step doubles the phase deviation in cycles.
+const FM_FEEDBACK: [f64; 8] = {
+    let mut gain = [0.0; 8];
+    let mut i = 1;
+    while i < 8 {
+        gain[i] = (1 << i) as f64 / 64.0;
+        i += 1;
+    }
+    gain
+};
+
+/// Key scaling rises 6 dB per octave, rounded up to 0.75 dB steps.
+/// ceil(log2(band^8)) counts those steps using only integer arithmetic.
+const FM_KSL: [f64; 16] = {
+    let mut db = [0.0; 16];
+    let mut band = 1;
+    while band < 16 {
+        let steps = (band as u64).pow(8).next_power_of_two().ilog2();
+        db[band] = 18.0 + 0.75 * steps as f64;
+        band += 1;
+    }
+    db
+};
 
 /// One synthesizer sample every 36 M2 cycles (3.58 MHz / 72).
 const FM_DIVIDER: u8 = 36;
@@ -1027,7 +1083,7 @@ impl Fm {
     }
 
     fn patch(&self, inst: u8) -> [u8; 8] {
-        if inst == 0 { self.custom } else { FM_PATCHES[inst as usize - 1] }
+        if inst == 0 { self.custom } else { FM_VOICES[inst as usize - 1] }
     }
 
     fn set_reset(&mut self, on: bool) {
@@ -1168,7 +1224,7 @@ impl Fm {
             let level = if o == 0 { (p[2] & 0x3F) as f64 * 0.75 } else { c.vol as f64 * 3.0 };
             let tremolo = if flags & 0x80 != 0 { am_db } else { 0.0 };
             levels[o] = c.ops[o].env + ksl + level + tremolo;
-            let step = ((c.fnum as u32) << c.block) as f64 * FM_MULT[(flags & 0x0F) as usize];
+            let step = ((c.fnum as u32) << c.block) as f64 * fm_multiplier(flags & 0x0F);
             let step = if flags & 0x40 != 0 { step * vib } else { step };
             // fnum << block / 2^19 cycles per sample, in u32 phase units.
             c.ops[o].phase = c.ops[o].phase.wrapping_add((step * 8192.0) as u64 as u32);
@@ -1665,6 +1721,38 @@ mod tests {
         m.cpu_write(0xC000, 4);
         assert_eq!(prg_bank8(&mut m, 0xC000), 4);
         assert_eq!(prg_bank8(&mut m, 0xE000), 15);
+    }
+
+    #[test]
+    fn vrc7_voices_sound_and_release() {
+        let mut fm = Fm::new();
+        for r in 0..8 {
+            fm.select = r;
+            fm.write(r + 1);
+        }
+        assert_eq!(fm.patch(0), [1, 2, 3, 4, 5, 6, 7, 8]);
+        for inst in 1..=15 {
+            let mut fm = Fm::new();
+            for (reg, value) in [(0x30, inst << 4), (0x10, 0x80), (0x20, 0x18)] {
+                fm.select = reg;
+                fm.write(value);
+            }
+            let mut peak = 0.0f64;
+            for _ in 0..6000 {
+                let sample = fm.channel(0, 0.0, 1.0);
+                assert!(sample.is_finite() && sample.abs() <= 1.0);
+                peak = peak.max(sample.abs());
+            }
+            assert!(peak > 0.1, "silent preset {inst}");
+            fm.write(0x08);
+            for _ in 0..(FM_RATE as usize * 6) {
+                if fm.ch[0].ops[1].stage == EG_OFF {
+                    break;
+                }
+                fm.channel(0, 0.0, 1.0);
+            }
+            assert_eq!(fm.ch[0].ops[1].stage, EG_OFF, "stuck preset {inst}");
+        }
     }
 
     #[test]

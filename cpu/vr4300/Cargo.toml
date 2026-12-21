@@ -3,7 +3,8 @@ name = "aruannex-vr4300"
 version = "0.1.0"
 edition = "2024"
 description = "NEC VR4300 (MIPS III) CPU core with COP0, TLB and COP1"
-license = "MIT"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 aruan-snap = { package = "aruannex-snap", path = "../../snap" }

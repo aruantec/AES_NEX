@@ -248,9 +248,22 @@ Passing suites:
 Known gaps:
 - One sprite-overflow timing case and one APU reset case
   (`4017_written`) still fail.
-- VRC7 FM synthesis is approximate.
+- VRC7 FM synthesis uses 15 original approximations of the built-in
+  instruments. Games can still program instrument 0 directly.
 - FDS and a handful of rare boards are not emulated yet.
 
 ## License
 
-MIT. No ROMs are included.
+Copyright (c) 2026 aruantec
+
+The original code in this revision is available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You can use, modify
+and share it for noncommercial purposes under those terms. Include the
+[license text or its URL](https://polyformproject.org/licenses/noncommercial/1.0.0)
+and any required notices when sharing copies.
+
+For commercial use outside the license, contact [aruantec](https://www.aruantec.com/).
+Earlier releases retain their original terms. Third-party material remains
+under its own licenses.
+
+No ROMs are included.

@@ -3,7 +3,8 @@ name = "aruannex-6502"
 version = "0.1.0"
 edition = "2024"
 description = "Cycle-stepped MOS 6502 / Ricoh 2A03 CPU core"
-license = "MIT"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 aruan-snap = { package = "aruannex-snap", path = "../../snap" }

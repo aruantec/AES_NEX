@@ -3,7 +3,8 @@ name = "aruannex-arm7"
 version = "0.1.0"
 edition = "2024"
 description = "ARM7TDMI CPU core (ARMv4T: ARM and Thumb)"
-license = "MIT"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 aruan-snap = { package = "aruannex-snap", path = "../../snap" }

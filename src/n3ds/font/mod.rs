@@ -11,17 +11,16 @@
 //! body (just past its 8-byte magic + size); the sheet data offset points
 //! at the first sheet.
 //!
-//! The glyphs are ours: the public-domain 8x8 set in `glyphs` scaled 3x
-//! with the Scale3x edge rules, plus button icons (U+E000..U+E006, the
-//! codes 3dbrew lists) drawn here. Sheets are A4 (4-bit alpha), stored in
-//! the PICA200's 8x8-tile Morton order, top row first.
+//! The stroke renderer draws directly into A4 cells, including the
+//! button labels at U+E000..U+E006. Sheets use the PICA200's 8x8-tile
+//! Morton order, top row first.
 
-pub mod glyphs;
+mod glyphs;
 
 use crate::n3ds::gpu::fb::tiled_index;
 use std::sync::OnceLock;
 
-/// Glyph cell size in sheet pixels (8x8 source glyphs scaled 3x).
+/// Glyph cell size in sheet pixels.
 pub const CELL_W: u8 = 24;
 pub const CELL_H: u8 = 24;
 /// Rows from the cell top to the baseline.
@@ -65,57 +64,6 @@ struct Glyph {
 
 type Cell = [[u8; CELL_W as usize]; CELL_H as usize];
 
-fn bit(g: &[u8; 8], x: i32, y: i32) -> bool {
-    (0..8).contains(&x) && (0..8).contains(&y) && g[y as usize] >> x & 1 != 0
-}
-
-/// Scale3x (the published edge rules): each source pixel becomes 3x3,
-/// diagonal edges get filled corners instead of stair steps.
-fn scale3x(g: &[u8; 8]) -> Cell {
-    let mut out = [[0u8; 24]; 24];
-    for y in 0..8i32 {
-        for x in 0..8i32 {
-            let p = |dx: i32, dy: i32| bit(g, x + dx, y + dy);
-            let (a, b, c) = (p(-1, -1), p(0, -1), p(1, -1));
-            let (d, e, f) = (p(-1, 0), p(0, 0), p(1, 0));
-            let (gg, h, i) = (p(-1, 1), p(0, 1), p(1, 1));
-            let mut q = [e; 9];
-            if b != h && d != f {
-                q[0] = if d == b { d } else { e };
-                q[1] = if (d == b && e != c) || (b == f && e != a) {
-                    b
-                } else {
-                    e
-                };
-                q[2] = if b == f { f } else { e };
-                q[3] = if (d == b && e != gg) || (d == h && e != a) {
-                    d
-                } else {
-                    e
-                };
-                q[5] = if (b == f && e != i) || (h == f && e != c) {
-                    f
-                } else {
-                    e
-                };
-                q[6] = if d == h { d } else { e };
-                q[7] = if (d == h && e != i) || (h == f && e != gg) {
-                    h
-                } else {
-                    e
-                };
-                q[8] = if h == f { f } else { e };
-            }
-            for (k, &on) in q.iter().enumerate() {
-                if on {
-                    out[(y * 3) as usize + k / 3][(x * 3) as usize + k % 3] = 15;
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Button icon: a filled disc (A/B/X/Y) or rounded box (L/R) with the
 /// letter cut out, or a D-pad cross.
 fn icon(kind: u8) -> Cell {
@@ -147,23 +95,10 @@ fn icon(kind: u8) -> Cell {
         }
     }
     if kind != b'+' {
-        // The letter at 2x, centred on its ink.
-        let g = &glyphs::BASIC_LATIN.1[kind as usize];
-        let cols: Vec<i32> = (0..8).filter(|&x| (0..8).any(|y| bit(g, x, y))).collect();
-        let rows: Vec<i32> = (0..8).filter(|&y| (0..8).any(|x| bit(g, x, y))).collect();
-        let (x0, x1) = (cols[0], *cols.last().unwrap());
-        let (y0, y1) = (rows[0], *rows.last().unwrap());
-        let ox = 12 - (x1 - x0 + 1);
-        let oy = if matches!(kind, b'L' | b'R') { 13 } else { 12 } - (y1 - y0 + 1);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                if bit(g, x, y) {
-                    for (sx, sy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let px = ox + (x - x0) * 2 + sx;
-                        let py = oy + (y - y0) * 2 + sy;
-                        c[py as usize][px as usize] = 0;
-                    }
-                }
+        let mask = glyphs::button(kind);
+        for (row, holes) in c.iter_mut().zip(mask) {
+            for (p, alpha) in row.iter_mut().zip(holes) {
+                *p = p.saturating_sub(alpha);
             }
         }
     }
@@ -201,26 +136,18 @@ fn glyph(code: u16, cell: Cell, blank: u8) -> Glyph {
 /// Every glyph, sorted by code point.
 fn glyph_set() -> Vec<Glyph> {
     let mut v = Vec::new();
-    let mut table = |first: u32, rows: &[[u8; 8]]| {
-        for (i, g) in rows.iter().enumerate() {
-            let code = first + i as u32;
-            // Spaces; the soft hyphen is kept as an invisible zero advance.
-            let space = matches!(code, 0x20 | 0xA0 | 0xAD);
-            let control = code < 0x20 || code == 0x7F;
-            if control || (!space && g.iter().all(|&r| r == 0)) {
-                continue;
-            }
-            let blank = if code == 0xAD { 0 } else { 10 };
-            v.push(glyph(code as u16, scale3x(g), blank));
-        }
-    };
-    table(glyphs::BASIC_LATIN.0, &glyphs::BASIC_LATIN.1);
-    table(glyphs::LATIN_1.0, &glyphs::LATIN_1.1);
-    table(glyphs::GREEK.0, &glyphs::GREEK.1);
-    table(glyphs::HIRAGANA.0, &glyphs::HIRAGANA.1);
-    for &(code, g) in glyphs::EXTRAS {
-        let blank = if code == 0x3000 { 24 } else { 10 };
-        v.push(glyph(code as u16, scale3x(&g), blank));
+    let codes = (' '..='~')
+        .chain('\u{a0}'..='ÿ')
+        .chain('ΐ'..='ω')
+        .chain('ぁ'..='ゔ')
+        .chain("゛゜ゝゞ–—‘’“”•…←↑→↓　、。「」ー".chars());
+    for c in codes {
+        let blank = match c {
+            '\u{ad}' => 0, // soft hyphen
+            '　' => CELL_W,
+            _ => 10,
+        };
+        v.push(glyph(c as u16, glyphs::draw(c), blank));
     }
     for (i, k) in b"ABXYLR+".iter().enumerate() {
         v.push(glyph(0xE000 + i as u16, icon(*k), 10));
@@ -595,6 +522,27 @@ mod tests {
         // The alternate character is '?'.
         let alter = rd16(d, 0x14 + 8 + 2);
         assert_eq!(Some(alter), index_of(d, 0, b'?' as u16));
+    }
+
+    #[test]
+    fn strokes_survive_sheet_packing() {
+        let d = cfnt();
+        let set = glyph_set();
+        assert_eq!(set.len(), 362);
+        for (i, glyph) in set.iter().enumerate() {
+            let blank = matches!(glyph.code, 0x20 | 0xa0 | 0xad | 0x3000);
+            assert_eq!(glyph.width.glyph == 0, blank, "U+{:04X}", glyph.code);
+            for (y, row) in glyph.px.iter().enumerate() {
+                for (x, &alpha) in row.iter().enumerate() {
+                    assert_eq!(texel(d, 0, i as u16, x as u32, y as u32), alpha);
+                }
+            }
+        }
+        let pixels = |c: char| &set[index_of(d, 0, c as u16).unwrap() as usize].px;
+        assert!(pixels('A').iter().flatten().any(|a| (1..15).contains(a)));
+        for (a, b) in [('e', 'é'), ('Α', 'Δ'), ('ぁ', 'あ'), ('は', 'ぱ'), ('ぱ', 'ば')] {
+            assert_ne!(pixels(a), pixels(b));
+        }
     }
 
     #[test]

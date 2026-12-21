@@ -3,7 +3,7 @@ name = "aruannex"
 version = "0.1.0"
 edition = "2024"
 description = "Nintendo console emulator cores (NES, SNES, N64, GBA, 3DS) — standalone library, written from public hardware documentation"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace]
 members = ["cpu/m6502", "cpu/w65816", "cpu/spc700", "cpu/vr4300", "cpu/arm7tdmi", "cpu/arm11", "snap"]

@@ -17,10 +17,6 @@ use aruan_snap::{Reader, Result, Writer};
 /// fixed divider of roughly 240 Hz.
 const FRAME_DIVIDER: u32 = 7457;
 
-const LENGTHS: [u8; 32] = [
-    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
-];
-
 /// One MMC5 pulse: a 2A03 pulse without the sweep unit (and without
 /// the low-period mute).
 #[derive(Clone, Default)]
@@ -53,7 +49,7 @@ impl Pulse {
             _ => {
                 self.period = (self.period & 0xFF) | ((v as u16 & 7) << 8);
                 if self.enabled {
-                    self.length = LENGTHS[(v >> 3) as usize];
+                    self.length = crate::nes::apu::length_reload(v >> 3);
                 }
                 self.step = 0;
                 self.env_start = true;

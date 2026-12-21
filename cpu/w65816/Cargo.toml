@@ -3,7 +3,8 @@ name = "aruannex-65816"
 version = "0.1.0"
 edition = "2024"
 description = "Cycle-stepped WDC 65C816 / Ricoh 5A22 CPU core"
-license = "MIT"
+# https://polyformproject.org/licenses/noncommercial/1.0.0
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 aruan-snap = { package = "aruannex-snap", path = "../../snap" }

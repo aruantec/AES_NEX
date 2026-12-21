@@ -5,15 +5,28 @@
 use super::cart::Region;
 use aruan_snap::{Reader, Result, Writer};
 
-const LENGTHS: [u8; 32] = [
-    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
-];
+/// The 2A03 and MMC5 share the five-bit length encoding. Odd codes
+/// count in pairs (zero wraps to 254). Even codes select one of two
+/// duration scales with three additional durations at the end of each.
+pub(super) fn length_reload(code: u8) -> u8 {
+    let code = code & 31;
+    if code & 1 != 0 {
+        return if code == 1 { 254 } else { code - 1 };
+    }
+    let base = if code < 16 { 10 } else { 12 };
+    match (code >> 1) & 7 {
+        n @ 0..=4 => base << n,
+        5 => 6 * base,
+        6 => base + 4,
+        _ => 3 * base - 4,
+    }
+}
+
 const DUTY: [u8; 4] = [0b0000_0010, 0b0000_0110, 0b0001_1110, 0b1111_1001];
 const NOISE_NTSC: [u16; 16] = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068];
 const NOISE_PAL: [u16; 16] = [4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778];
 const DMC_NTSC: [u16; 16] = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54];
 const DMC_PAL: [u16; 16] = [398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50];
-const TRI: [u8; 32] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 #[derive(Clone, Default)]
 struct Envelope {
@@ -102,7 +115,7 @@ impl Length {
 
     fn write_len(&mut self, index: u8) {
         if self.enabled {
-            self.reload = Some(LENGTHS[index as usize & 31]);
+            self.reload = Some(length_reload(index));
         }
     }
 
@@ -303,7 +316,7 @@ impl Triangle {
     }
 
     fn output(&self) -> u8 {
-        TRI[self.step as usize]
+        if self.step < 16 { 15 - self.step } else { self.step - 16 }
     }
 
     fn save(&self, w: &mut Writer) {
