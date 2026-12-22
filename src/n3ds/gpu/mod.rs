@@ -1587,6 +1587,13 @@ impl Pica {
         }
     }
 
+    /// Consume the current frame's GPU prefetch, if still valid. The
+    /// returned snapshot no longer borrows PICA or guest memory.
+    #[cfg(feature = "host-gpu")]
+    pub fn take_prefetched_screens(&self) -> Option<host::PendingScreens> {
+        lock(self.host.as_ref()?).take_prefetched([self.lcd_regs(0), self.lcd_regs(1)])
+    }
+
     pub fn screens(&self, mem: &PhysMem) -> Screens {
         if let Some(h) = &self.host {
             let mut h = lock(h);

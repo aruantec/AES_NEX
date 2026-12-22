@@ -769,7 +769,7 @@ pub struct HostGpu {
     /// Marker per (surface, row offset, height), reused while alive.
     marker_of: HashMap<(u64, u32, u32), Arc<Decoded>>,
     /// Read-back buffers of the screens (storage, mappable) by size.
-    screen_bufs: HashMap<u64, (wgpu::Buffer, wgpu::Buffer)>,
+    screen_bufs: HashMap<u64, (wgpu::Buffer, ReadPool)>,
     /// A screens read-back started by `prefetch_screens`.
     pending: Option<PendingScreens>,
     /// Changes whenever a surface may have changed (a prefetched
@@ -874,12 +874,14 @@ impl HostGpu {
     pub fn set_scale(&mut self, raw: &MemRaw, k: u32) {
         self.resolve_range(raw, 0, u32::MAX);
         self.clear();
+        self.screen_bufs.clear();
         self.k = k.clamp(1, MAX_SCALE);
     }
 
     /// Drops every surface without writing it back (memory was replaced).
     pub fn clear(&mut self) {
         self.generation += 1;
+        self.pending = None;
         self.surfs.clear();
         self.markers.clear();
         self.marker_of.clear();
@@ -1844,59 +1846,20 @@ impl HostGpu {
     /// each LCD buffer where memory still matches it, else memory's
     /// picture enlarged.
     pub fn screens(&mut self, mem: &crate::n3ds::mem::PhysMem, regs: [&[u32]; 2]) -> [Vec<u32>; 2] {
-        let want: [Vec<u32>; 2] = [regs[0].to_vec(), regs[1].to_vec()];
-        if let Some(p) = self.pending.take() {
-            let fresh = p.regs == want && p.generation == self.generation;
-            let out = self.finish(p);
-            if fresh {
-                return out;
-            }
-        }
-        let p = self.start_screens(mem, regs);
-        self.finish(p)
+        let p = self.take_prefetched(regs).unwrap_or_else(|| self.start_screens(mem, regs));
+        p.with_pixels(|_, top, bottom| [top.to_vec(), bottom.to_vec()])
     }
 
-    /// Starts reading the screens back without waiting (`N3ds::run_frame`
-    /// calls it at the end of a frame): a `screens` right after, with no
-    /// GPU work in between, finds them read — the copy ran while the
-    /// emulation thread was busy with audio and pacing.
+    /// Hand off a complete LCD snapshot without waiting for the GPU.
+    pub(super) fn take_prefetched(&mut self, regs: [&[u32]; 2]) -> Option<PendingScreens> {
+        let p = self.pending.take()?;
+        (p.generation == self.generation && p.regs[0] == regs[0] && p.regs[1] == regs[1]).then_some(p)
+    }
+
     pub fn prefetch_screens(&mut self, mem: &crate::n3ds::mem::PhysMem, regs: [&[u32]; 2]) {
-        if let Some(p) = self.pending.take() {
-            let _ = self.finish(p);
-        }
-        let p = self.start_screens(mem, regs);
-        self.pending = Some(p);
-    }
-
-    /// Waits for a read-back and hands out the pictures.
-    fn finish(&mut self, p: PendingScreens) -> [Vec<u32>; 2] {
-        let mut out = p.cpu;
-        if p.reads.is_empty() {
-            return out;
-        }
-        let _ = self
-            .core
-            .gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely());
-        self.stats.screen_reads += 1;
-        for (screen, b) in &p.reads {
-            // One copy, straight from the mapped buffer.
-            if let Ok(m) = b.slice(..).get_mapped_range() {
-                let mut v = vec![0u32; m.len() / 4];
-                // SAFETY: `v` holds exactly `m.len()` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        m.as_ptr(),
-                        v.as_mut_ptr() as *mut u8,
-                        v.len() * 4,
-                    )
-                };
-                out[*screen] = v;
-            }
-            b.unmap();
-        }
-        out
+        // A skipped frame can release its mapping without copying the LCDs.
+        self.pending = None;
+        self.pending = Some(self.start_screens(mem, regs));
     }
 
     fn start_screens(
@@ -1907,7 +1870,7 @@ impl HostGpu {
         let k = self.k as usize;
         let mut out: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         let mut enc = self.core.gpu.encoder();
-        let mut reads: Vec<(usize, wgpu::Buffer)> = Vec::new();
+        let mut reads = Vec::with_capacity(2);
         for screen in 0..2 {
             let w = if screen == 0 {
                 lcd::TOP_W
@@ -1939,15 +1902,8 @@ impl HostGpu {
             let Some(i) = found else {
                 let mut native = vec![0u32; w * lcd::SCREEN_H];
                 pdc.render(mem, w, false, &mut native);
-                let (ow, oh) = (w * k, lcd::SCREEN_H * k);
-                let mut big = vec![0u32; ow * oh];
-                for (yy, row) in big.chunks_exact_mut(ow).enumerate() {
-                    let src = &native[(yy / k) * w..(yy / k + 1) * w];
-                    for (xx, px) in row.iter_mut().enumerate() {
-                        *px = src[xx / k];
-                    }
-                }
-                out[screen] = big;
+                // Expand native LCDs on the consumer, outside the audio deadline.
+                out[screen] = native;
                 continue;
             };
             let s = &self.surfs[i];
@@ -1956,24 +1912,16 @@ impl HostGpu {
             let size = (ow * oh * 4) as u64;
             let dev = &self.core.gpu.device;
             // Keyed by size and screen (top and bottom may be the same size).
-            let (ob, rb) = self
-                .screen_bufs
-                .entry(size << 1 | screen as u64)
-                .or_insert_with(|| {
-                    let b = |usage| {
-                        dev.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("n3ds screen"),
-                            size,
-                            usage,
-                            mapped_at_creation: false,
-                        })
-                    };
-                    (
-                        b(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-                        b(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
-                    )
-                })
-                .clone();
+            let make = |usage| dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("n3ds screen"), size, usage, mapped_at_creation: false,
+            });
+            let (ob, pool) = self.screen_bufs.entry(size << 1 | screen as u64)
+                .or_insert_with(|| (make(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
+                                    ReadPool::default()));
+            // The queue serializes use of the storage buffer. A mapped copy
+            // stays exclusively with its consumer until the frame is released.
+            let rb = pool.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                .unwrap_or_else(|| make(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
             let p =
                 self.core
                     .gpu
@@ -2002,18 +1950,23 @@ impl HostGpu {
                     ],
                 });
             dispatch(&mut enc, pipe, &bg, ow.div_ceil(8), oh.div_ceil(8));
-            enc.copy_buffer_to_buffer(&ob, 0, &rb, 0, size);
-            reads.push((screen, rb));
+            enc.copy_buffer_to_buffer(&*ob, 0, &rb, 0, size);
+            reads.push(ScreenRead { screen, buffer: rb, pool: pool.clone() });
         }
-        if !reads.is_empty() {
-            self.core.gpu.queue.submit([enc.finish()]);
-            for (_, b) in &reads {
-                b.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let wait = if reads.is_empty() {
+            None
+        } else {
+            let gpu = &self.core.gpu;
+            let index = gpu.queue.submit([enc.finish()]);
+            for read in &reads {
+                read.buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             }
-            // Get the copy going; `finish` waits for it.
-            let _ = self.core.gpu.device.poll(wgpu::PollType::Poll);
-        }
+            self.stats.screen_reads += 1;
+            Some((gpu.device.clone(), index))
+        };
         PendingScreens {
+            scale: self.k,
+            wait,
             regs: [regs[0].to_vec(), regs[1].to_vec()],
             generation: self.generation,
             cpu: out,
@@ -2022,12 +1975,73 @@ impl HostGpu {
     }
 }
 
-/// A read-back of the screens in flight.
-struct PendingScreens {
-    /// The LCD registers it was started for, and the surfaces' generation.
+type ReadPool = Arc<Mutex<Vec<wgpu::Buffer>>>;
+
+struct ScreenRead {
+    screen: usize,
+    buffer: wgpu::Buffer,
+    pool: ReadPool,
+}
+
+impl Drop for ScreenRead {
+    fn drop(&mut self) {
+        // Also cancels pending maps when a more recent frame wins.
+        self.buffer.unmap();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 3 {
+            pool.push(self.buffer.clone());
+        }
+    }
+}
+
+/// One in-flight pair of LCDs. Can be sent to a display thread or dropped.
+pub struct PendingScreens {
     regs: [Vec<u32>; 2],
     generation: u64,
-    /// Screens made on the CPU (no surface), by screen.
+    scale: u32,
+    wait: Option<(wgpu::Device, wgpu::SubmissionIndex)>,
     cpu: [Vec<u32>; 2],
-    reads: Vec<(usize, wgpu::Buffer)>,
+    reads: Vec<ScreenRead>,
+}
+
+impl PendingScreens {
+    /// Lend the scaled RGBA pixels directly to the consumer. The callback
+    /// ends before the mappings are released and recycled for another frame.
+    pub fn with_pixels<R>(mut self, consume: impl FnOnce(u32, &[u32], &[u32]) -> R) -> R {
+        let k = self.scale as usize;
+        if k > 1 {
+            for (native, w) in self.cpu.iter_mut().zip([lcd::TOP_W, lcd::BOTTOM_W]) {
+                if native.is_empty() { continue; }
+                let stride = w * k;
+                let mut enlarged = Vec::with_capacity(stride * lcd::SCREEN_H * k);
+                for row in native.chunks_exact(w) {
+                    let start = enlarged.len();
+                    for &p in row {
+                        enlarged.extend(std::iter::repeat_n(p, k));
+                    }
+                    for _ in 1..k {
+                        enlarged.extend_from_within(start..start + stride);
+                    }
+                }
+                *native = enlarged;
+            }
+        }
+        let mut views = [None, None];
+        if let Some((device, index)) = self.wait.take() {
+            // Later emulated frames may already be queued on the device.
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+            for read in &self.reads {
+                views[read.screen] = read.buffer.slice(..).get_mapped_range().ok();
+            }
+        }
+        let pixels = |i: usize| -> &[u32] {
+            let Some(view) = &views[i] else { return &self.cpu[i] };
+            // SAFETY: the complete mapping starts at offset zero, contains
+            // only RGBA words and every u32 bit pattern is valid.
+            let (prefix, words, suffix) = unsafe { view.align_to::<u32>() };
+            assert!(prefix.is_empty() && suffix.is_empty());
+            words
+        };
+        consume(self.scale, pixels(0), pixels(1))
+    }
 }

@@ -950,6 +950,12 @@ fn prefetched_screens_are_used_only_while_current() {
     let pre = p.screens(&m);
     assert!(pre.top == direct.top && pre.bottom == direct.bottom);
     assert!(p.host_stats().unwrap().screen_reads >= 2);
+    // The publisher owns this snapshot while the GPU renders more frames.
+    p.prefetch_screens(&m);
+    let held = p.take_prefetched_screens().unwrap();
+    assert!(p.take_prefetched_screens().is_none());
+    p.prefetch_screens(&m);
+    drop(p.take_prefetched_screens().unwrap());
     // Prefetch, then draw a white frame: the screens show the new one.
     p.prefetch_screens(&m);
     let mut c = Cmd::default();
@@ -966,6 +972,13 @@ fn prefetched_screens_are_used_only_while_current() {
     let fb = FCRAM_BASE + 0x40_0000;
     p.display_transfer(&mut m, COLOR, fb, w | h << 16, w | h << 16, 1 << 12);
     let after = p.screens(&m);
+    std::thread::spawn(move || {
+        held.with_pixels(|scale, top, bottom| {
+            assert_eq!(scale, 2);
+            assert_eq!(top, direct.top);
+            assert_eq!(bottom, direct.bottom);
+        });
+    }).join().unwrap();
     assert_eq!(
         after.top[1000] & 0xFF_FFFF,
         0xFF_FFFF,
